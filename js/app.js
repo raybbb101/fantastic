@@ -1,0 +1,582 @@
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { HandTracker } from './hand.js';
+import { Voice } from './voice.js';
+import { BreathDetector } from './breath.js';
+import { OrientationCamera } from './orientation.js';
+import { Sparkles, chime, audio, breeze } from './fx.js';
+import { Plant, Flyers, fixMaterials, seedParts } from './plant.js';
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const DEBUG = params.has('debug');
+const DEMO = params.has('demo');
+
+const PALM_M = 0.085; // real wrist→middle knuckle length (m)
+const CAM_FOV_LONG = 66; // degrees across the long side of a typical phone camera frame
+const SUN_U = 0.2; // horizontal position of the sun in the panorama (0..1), set by the build
+
+// ---------------------------------------------------------------- renderer & scene
+const video = $('cam');
+const canvas = $('gl');
+const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NeutralToneMapping;
+renderer.toneMappingExposure = 1.0;
+renderer.setClearColor(0x000000, 0);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 200);
+scene.add(camera);
+const pmrem = new THREE.PMREMGenerator(renderer);
+const roomEnv = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+scene.environment = roomEnv;
+scene.environmentIntensity = 0.75;
+
+const hemi = new THREE.HemisphereLight(0xfff6e8, 0x4a3b28, 1.0);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff0dc, 1.8);
+sun.position.set(0.4, 1, 0.5);
+scene.add(sun, sun.target);
+
+const sparkles = new Sparkles(500);
+scene.add(sparkles.points);
+
+const orient = new OrientationCamera(camera, canvas);
+if (DEMO) orient.pitch = 0.5;
+
+// soft contact shadow under the plant
+function shadowTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grd = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grd.addColorStop(0, 'rgba(0,0,0,0.55)');
+  grd.addColorStop(0.5, 'rgba(0,0,0,0.25)');
+  grd.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+const contact = new THREE.Mesh(
+  new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ map: shadowTexture(), transparent: true, depthWrite: false, toneMapped: false }),
+);
+contact.renderOrder = -1;
+
+// anchor = where the palm is, upright in the world
+const anchor = new THREE.Group();
+scene.add(anchor);
+anchor.visible = false;
+
+// ---------------------------------------------------------------- state
+let assets = null;
+let plant = null;
+let flyers = null;
+let ambient = null;
+let dreamSphere = null;
+let dreamEnv = null;
+let state = 'idle'; // idle | growing | ready | blown | dream
+let stateT = 0;
+let hand = null;
+let lastHandSeen = -1e9;
+let mirror = false;
+let facing = 'environment';
+let view = { w: 1, h: 1, vw: 1280, vh: 720, scale: 1, ox: 0, oy: 0 };
+let fDisp = 800;
+let buttonBlow = 0;
+let btnBlowHeld = false;
+let dream = 0; // 0..1 transition
+let blownAt = 0;
+let started = false;
+const hintEl = $('hint');
+let hintOverride = null;
+let hintOverrideUntil = 0;
+
+function setHint(text, ms = 0) {
+  if (ms) {
+    hintOverride = text;
+    hintOverrideUntil = performance.now() + ms;
+  } else if (performance.now() > hintOverrideUntil) {
+    if (hintEl.textContent !== (text || '')) hintEl.textContent = text || '';
+  }
+  if (ms) hintEl.textContent = text;
+}
+
+// ---------------------------------------------------------------- loading
+const loadInfo = $('loadInfo');
+const startBtn = $('btnStart');
+const tracker = new HandTracker();
+
+async function loadAssets() {
+  const loader = new GLTFLoader();
+  const files = ['assets/seed.glb', 'assets/sprout.glb', 'assets/dandelion.glb'];
+  let done = 0;
+  const gl = await Promise.all(files.map((f) => loader.loadAsync(f).then((g) => {
+    done++;
+    loadInfo.textContent = `3Dモデル ${done}/${files.length}`;
+    return g;
+  })));
+  gl.forEach((g) => fixMaterials(g.scene));
+  const seedScene = gl[0].scene;
+  return { seed: seedScene, sprout: gl[1].scene, dandelion: gl[2].scene, seedParts: seedParts(seedScene) };
+}
+
+async function boot() {
+  try {
+    assets = await loadAssets();
+    flyers = new Flyers(assets.seedParts, 260);
+    ambient = new Flyers(assets.seedParts, 420);
+    scene.add(flyers.set.group, ambient.set.group);
+    // compile shaders up-front to avoid a hitch when the seed appears
+    const warm = new Plant(assets, sparkles);
+    warm.update(20);
+    scene.add(warm.root);
+    renderer.compile(scene, camera);
+    scene.remove(warm.root);
+  } catch (e) {
+    console.error(e);
+    loadInfo.textContent = '3Dモデルの読み込みに失敗しました。再読み込みしてください。';
+    return;
+  }
+  startBtn.disabled = false;
+  startBtn.textContent = 'はじめる';
+  loadInfo.textContent = '';
+  tracker.init().catch((e) => {
+    console.warn('hand tracker failed', e);
+    setHint('手の検出を読み込めませんでした。画面の中央にタンポポを出します', 4000);
+  });
+}
+boot();
+
+// ---------------------------------------------------------------- camera
+async function startCamera() {
+  if (DEMO) return false;
+  if (video.srcObject) video.srcObject.getTracks().forEach((t) => t.stop());
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await video.play().catch(() => {});
+    const s = stream.getVideoTracks()[0].getSettings();
+    mirror = (s.facingMode || facing) === 'user';
+    video.classList.toggle('mirror', mirror);
+    $('debug').classList.toggle('mirror', mirror);
+    return true;
+  } catch (e) {
+    console.warn(e);
+    setHint('カメラを使えませんでした。ブラウザの設定でカメラを許可してください', 6000);
+    return false;
+  }
+}
+
+function layout() {
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  const vw = video.videoWidth || (w > h ? 1280 : 720);
+  const vh = video.videoHeight || (w > h ? 720 : 1280);
+  const scale = Math.max(w / vw, h / vh);
+  const fVid = (Math.max(vw, vh) / 2) / Math.tan(THREE.MathUtils.degToRad(CAM_FOV_LONG / 2));
+  fDisp = fVid * scale;
+  camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan((h / 2) / fDisp));
+  camera.updateProjectionMatrix();
+  view = { w, h, vw, vh, scale, ox: (w - vw * scale) / 2, oy: (h - vh * scale) / 2 };
+  const dbg = $('debug');
+  dbg.width = w;
+  dbg.height = h;
+}
+window.addEventListener('resize', layout);
+video.addEventListener('loadedmetadata', layout);
+layout();
+
+// palm (normalised video coords) → point in camera space
+function palmToCamera(h) {
+  let sx = h.palm.x * view.vw * view.scale + view.ox;
+  const sy = h.palm.y * view.vh * view.scale + view.oy;
+  if (mirror) sx = view.w - sx;
+  const px = h.size * view.scale;
+  const z = THREE.MathUtils.clamp((fDisp * PALM_M) / Math.max(px, 1), 0.15, 1.3);
+  return new THREE.Vector3(((sx - view.w / 2) / fDisp) * z, (-(sy - view.h / 2) / fDisp) * z, -z);
+}
+
+const _v = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const anchorTarget = new THREE.Vector3();
+let anchorInit = false;
+
+function updateAnchor(dt, now) {
+  let target = null;
+  if (hand && state !== 'dream') {
+    target = palmToCamera(hand);
+    lastHandSeen = now;
+  } else if (!anchorInit) {
+    // no hand: put it in front of the camera, slightly below the centre
+    target = new THREE.Vector3(0, -0.07, -0.38);
+  }
+  if (target) {
+    camera.updateMatrixWorld();
+    anchorTarget.copy(target).applyMatrix4(camera.matrixWorld);
+    if (!anchorInit || anchor.position.distanceTo(anchorTarget) > 0.35) {
+      anchor.position.copy(anchorTarget);
+      anchorInit = true;
+    } else {
+      anchor.position.lerp(anchorTarget, 1 - Math.exp(-dt * 14));
+    }
+  }
+  // face the viewer, stay upright
+  camera.getWorldPosition(_v);
+  const yaw = Math.atan2(_v.x - anchor.position.x, _v.z - anchor.position.z);
+  anchor.rotation.set(0, yaw, 0);
+}
+
+// ---------------------------------------------------------------- the story
+function summon(source) {
+  if (!assets) return;
+  audio();
+  if (state === 'dream') exitDream();
+  if (state !== 'idle') return;
+  if (plant) anchor.remove(plant.root);
+  plant = new Plant(assets, sparkles);
+  anchor.add(plant.root);
+  anchor.add(contact);
+  contact.scale.setScalar(0.0001);
+  anchor.visible = true;
+  if (!hand) anchorInit = false;
+  state = 'growing';
+  stateT = 0;
+  chime([784, 1175, 1568, 2093], 0.08, 0.09);
+  if (navigator.vibrate) navigator.vibrate(30);
+  if (source) setHint(`「${source}」が聞こえたよ ✨`, 1800);
+  showRows();
+}
+
+function showRows() {
+  $('blowRow').hidden = !(state === 'ready' || state === 'blown');
+  $('dreamRow').hidden = state !== 'dream';
+  $('btnSummon').parentElement.hidden = state !== 'idle';
+}
+
+const camFwd = new THREE.Vector3();
+const toCam = new THREE.Vector3();
+const mWorld = new THREE.Matrix4();
+const dirW = new THREE.Vector3();
+let releaseAcc = 0;
+
+function blowUpdate(dt, strength) {
+  if (!plant || !(state === 'ready' || state === 'blown') || strength <= 0) return;
+  releaseAcc += dt * strength * 260;
+  const n = Math.floor(releaseAcc);
+  if (n <= 0) return;
+  releaseAcc -= n;
+  camera.getWorldDirection(camFwd);
+  plant.seedHead.updateMatrixWorld(true);
+  camera.getWorldPosition(_v);
+  toCam.copy(_v).sub(anchor.position).normalize();
+  const idx = plant.release(n, toCam);
+  for (const i of idx) {
+    plant.seedWorld(i, mWorld, dirW);
+    plant.attached[i] = false;
+    const speed = 0.45 + 1.4 * strength * (0.6 + Math.random() * 0.6);
+    const vel = camFwd.clone().multiplyScalar(speed)
+      .addScaledVector(dirW, 0.35 + Math.random() * 0.3)
+      .add(new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.15 + Math.random() * 0.35, (Math.random() - 0.5) * 0.5));
+    flyers.add(mWorld, vel, { scale: 1.0 });
+  }
+  if (state === 'ready') {
+    state = 'blown';
+    stateT = 0;
+    blownAt = performance.now();
+    chime([1046.5, 1318.5, 1568, 2093, 2637], 0.07, 0.08);
+  }
+}
+
+function enterDream() {
+  state = 'dream';
+  stateT = 0;
+  dream = 0;
+  if (!dreamSphere) {
+    const tex = new THREE.TextureLoader().load('assets/field.jpg', (t) => {
+      dreamEnv = pmrem.fromEquirectangular(t).texture;
+    });
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    const geo = new THREE.SphereGeometry(60, 96, 48);
+    geo.scale(-1, 1, 1);
+    dreamSphere = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }));
+    dreamSphere.renderOrder = -10;
+    scene.add(dreamSphere);
+  }
+  dreamSphere.visible = true;
+  // orient the panorama so the sunset glows in the direction the seeds flew
+  camera.getWorldDirection(camFwd);
+  const yawCam = Math.atan2(camFwd.z, camFwd.x);
+  dreamSphere.rotation.y = -(yawCam - SUN_U * Math.PI * 2) + 0.6;
+  breeze(true);
+  chime([523.25, 659.25, 783.99, 1046.5, 1318.5], 0.16, 0.07);
+  showRows();
+}
+
+function exitDream() {
+  state = 'idle';
+  stateT = 0;
+  dream = 0;
+  if (dreamSphere) {
+    dreamSphere.visible = false;
+    dreamSphere.material.opacity = 0;
+  }
+  video.style.opacity = 1;
+  scene.environment = roomEnv;
+  flyers && flyers.clear();
+  ambient && ambient.clear();
+  if (plant) { anchor.remove(plant.root); plant = null; }
+  anchor.remove(contact);
+  anchor.visible = false;
+  breeze(false);
+  showRows();
+}
+
+function spawnAmbient(n, center) {
+  const m = new THREE.Matrix4();
+  for (let i = 0; i < n; i++) {
+    const r = 0.8 + Math.pow(Math.random(), 0.7) * 6;
+    const a = Math.random() * Math.PI * 2;
+    const p = new THREE.Vector3(center.x + Math.cos(a) * r, center.y - 0.6 + Math.random() * 2.2, center.z + Math.sin(a) * r);
+    m.compose(p, new THREE.Quaternion(), new THREE.Vector3(1, 1, 1));
+    ambient.add(m, new THREE.Vector3((Math.random() - 0.5) * 0.2, 0.02, (Math.random() - 0.5) * 0.2), { scale: 4 + Math.random() * 3.5, ambient: true });
+  }
+}
+
+// ---------------------------------------------------------------- input
+const voice = new Voice({
+  onKeyword: (t) => summon(t.trim().slice(0, 12)),
+  onState: (s, t) => {
+    if (s === 'heard' && t) setHint(`🎤 「${t}」`, 1500);
+    if (s === 'error' && t !== 'aborted' && t !== 'no-speech') setHint('音声認識が使えませんでした。🌼ボタンを押してね', 3000);
+    if (s === 'end') $('btnTalk').classList.remove('on');
+  },
+});
+const breath = new BreathDetector();
+
+function hold(el, down, up) {
+  el.addEventListener('pointerdown', (e) => { e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add('on'); down(e); });
+  const end = (e) => { if (!el.classList.contains('on')) return; el.classList.remove('on'); up(e); };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+}
+
+$('btnSummon').addEventListener('click', () => summon());
+hold($('btnTalk'), () => {
+  audio();
+  if (!voice.supported) {
+    setHint('このブラウザは音声認識に対応していません。🌼ボタンを押してね', 3500);
+    return;
+  }
+  setHint('🎤 聞いています…「タンポポ」と言ってね', 4000);
+  voice.start();
+}, () => voice.stop());
+
+hold($('btnBlow'), () => { btnBlowHeld = true; buttonBlow = Math.max(buttonBlow, 0.85); }, () => { btnBlowHeld = false; });
+hold($('btnMicBlow'), async () => {
+  try {
+    await breath.start();
+    $('meter').hidden = false;
+    setHint('スマホのマイクに向かって「ふーっ」', 3000);
+  } catch (e) {
+    setHint('マイクを使えませんでした。🌬️ボタンを押してね', 3000);
+  }
+}, () => { breath.stop(); $('meter').hidden = true; });
+$('btnAgain').addEventListener('click', () => { exitDream(); summon(); });
+$('btnBack').addEventListener('click', () => exitDream());
+$('btnFlip').addEventListener('click', async () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  await startCamera();
+  layout();
+});
+
+let installEvt = null;
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  installEvt = e;
+  $('btnInstall').hidden = false;
+});
+$('btnInstall').addEventListener('click', async () => {
+  if (!installEvt) return;
+  installEvt.prompt();
+  await installEvt.userChoice.catch(() => {});
+  installEvt = null;
+  $('btnInstall').hidden = true;
+});
+
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true;
+  audio();
+  await orient.enable();
+  const ok = await startCamera();
+  $('start').hidden = true;
+  $('controls').hidden = false;
+  $('btnFlip').hidden = !ok;
+  try { await navigator.wakeLock?.request('screen'); } catch (_) {}
+  layout();
+  started = true;
+  showRows();
+});
+
+// ---------------------------------------------------------------- light estimation from the camera image
+const lightCanvas = document.createElement('canvas');
+lightCanvas.width = lightCanvas.height = 8;
+const lightCtx = lightCanvas.getContext('2d', { willReadFrequently: true });
+let lightT = 0;
+const camLight = new THREE.Color(1, 1, 1);
+let camLum = 0.5;
+function estimateLight() {
+  if (video.readyState < 2) return;
+  lightCtx.drawImage(video, 0, 0, 8, 8);
+  const d = lightCtx.getImageData(0, 0, 8, 8).data;
+  let r = 0, g = 0, b = 0;
+  for (let i = 0; i < d.length; i += 4) { r += d[i]; g += d[i + 1]; b += d[i + 2]; }
+  const n = d.length / 4;
+  r /= n * 255; g /= n * 255; b /= n * 255;
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  camLum += (lum - camLum) * 0.3;
+  const m = Math.max(r, g, b, 1e-3);
+  camLight.setRGB(0.55 + 0.45 * r / m, 0.55 + 0.45 * g / m, 0.55 + 0.45 * b / m);
+}
+
+// ---------------------------------------------------------------- debug overlay
+const dctx = $('debug').getContext('2d');
+if (DEBUG) $('debug').hidden = false;
+function drawDebug() {
+  dctx.clearRect(0, 0, view.w, view.h);
+  if (!hand) return;
+  dctx.fillStyle = '#0f0';
+  for (const p of hand.points) {
+    const x = p.x * view.vw * view.scale + view.ox;
+    const y = p.y * view.vh * view.scale + view.oy;
+    dctx.fillRect(x - 3, y - 3, 6, 6);
+  }
+}
+
+// ---------------------------------------------------------------- main loop
+const clock = new THREE.Timer();
+let fakeT = 0;
+function frame() {
+  clock.update();
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const now = performance.now();
+  const t = clock.getElapsed();
+  orient.update();
+  camera.updateMatrixWorld();
+
+  // hands
+  if (started && state !== 'dream') {
+    if (DEMO) {
+      fakeT += dt;
+      hand = { palm: { x: 0.5 + Math.sin(fakeT * 0.5) * 0.03, y: 0.68 }, size: 300 / view.scale, points: [] };
+    } else {
+      hand = tracker.ready ? tracker.detect(video, now) : null;
+    }
+  }
+  if (DEBUG) drawDebug();
+
+  // light from the camera picture
+  if ((lightT += dt) > 0.4 && state !== 'dream') {
+    lightT = 0;
+    estimateLight();
+  }
+  if (state !== 'dream') {
+    hemi.color.copy(camLight);
+    hemi.intensity = 0.55 + 1.1 * camLum;
+    sun.intensity = 0.8 + 2.0 * camLum;
+    sun.color.copy(camLight).lerp(new THREE.Color(1, 0.96, 0.9), 0.5);
+    renderer.toneMappingExposure = 0.9 + 0.35 * camLum;
+  }
+
+  updateAnchor(dt, now);
+  stateT += dt;
+
+  // story progression
+  if (plant && (state === 'growing' || state === 'ready' || state === 'blown')) {
+    plant.update(dt);
+    contact.scale.setScalar(0.02 + 0.09 * Math.min(1, plant.t / 9));
+    if (state === 'growing') {
+      const h = plant.hint();
+      if (h) setHint(h);
+      if (plant.ready) {
+        state = 'ready';
+        stateT = 0;
+        chime([1318.5, 1568], 0.12, 0.06);
+        showRows();
+      }
+    }
+  }
+  if (state === 'ready') setHint('息を吹きかけて！🎤を押しながらスマホに「ふーっ」、または🌬️ボタン');
+
+  // blowing
+  const micStrength = breath.update(dt);
+  if (!btnBlowHeld) buttonBlow = Math.max(0, buttonBlow - dt * 0.9);
+  else buttonBlow = Math.min(1, buttonBlow + dt * 0.8);
+  const strength = Math.max(micStrength, buttonBlow);
+  $('meterBar').style.width = `${Math.round(Math.max(breath.level, micStrength) * 100)}%`;
+  blowUpdate(dt, strength);
+
+  camera.getWorldPosition(_v2);
+  if (state === 'blown') {
+    setHint('わぁ…！ 綿毛が部屋いっぱいに');
+    const left = plant.remaining();
+    if ((left < plant.n * 0.15 && stateT > 3.5) || stateT > 9) {
+      // blow the rest away with the last gust
+      if (left > 0) blowUpdate(0.5, 1);
+      if (stateT > 4.5 || left === 0) enterDream();
+    }
+  }
+  if (flyers) flyers.update(dt, t, _v2, state === 'dream' ? { radius: 6, swirl: 0.25, floor: -0.9, ceil: 2.2 } : { radius: 3.2 });
+
+  // dream transition
+  if (state === 'dream') {
+    dream = Math.min(1, dream + dt / 3.5);
+    const e = dream * dream * (3 - 2 * dream);
+    dreamSphere.material.opacity = e;
+    dreamSphere.position.copy(_v2);
+    video.style.opacity = String(1 - e);
+    if (plant) {
+      anchor.scale.setScalar(Math.max(0.0001, 1 - e));
+      if (e >= 1) { anchor.visible = false; anchor.scale.setScalar(1); }
+    }
+    if (dreamEnv && e > 0.5 && scene.environment !== dreamEnv) scene.environment = dreamEnv;
+    hemi.color.set(0xffe9d0);
+    hemi.groundColor.set(0x4a6a2a);
+    hemi.intensity = 0.9;
+    sun.color.set(0xffd9a8);
+    sun.intensity = 2.4;
+    renderer.toneMappingExposure = 1.0;
+    if (ambient.items.length < 380 && Math.random() < 0.6) spawnAmbient(3, _v2);
+    ambient.update(dt, t, _v2, { radius: 7, swirl: 0.12, floor: -0.8, ceil: 2.5 });
+    if (stateT > 2 && stateT < 9) setHint('夢のタンポポ畑へようこそ 🌼 スマホを動かして見回してね');
+    else if (stateT >= 9) setHint('');
+  } else if (state === 'idle' && started) {
+    if (!hand && !DEMO && tracker.ready) setHint('手のひらをカメラに映してね ✋');
+    else if (!tracker.ready && !DEMO) setHint('手の検出を準備中… 🌼ボタンでも始められます');
+    else setHint('「タンポポ」と言うか、🌼ボタンを押してね（🎤は押しながら話す）');
+  } else if (state === 'growing' && !hand && !DEMO && now - lastHandSeen > 1500 && plant && plant.t > 3) {
+    setHint('手のひらをカメラに映し続けてね ✋', 1200);
+  }
+
+  sparkles.update(dt);
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- PWA
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
+
+// expose for testing
+window.__tanpopo = { summon, get trackerReady() { return tracker.ready; }, get state() { return state; }, blow: (s = 1) => { buttonBlow = s; } };

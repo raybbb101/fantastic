@@ -1,0 +1,19 @@
+{
+  "name": "タンポポAR",
+  "short_name": "タンポポAR",
+  "description": "手のひらにタンポポを咲かせて、綿毛を吹くと夢のタンポポ畑へ。",
+  "lang": "ja",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "portrait",
+  "background_color": "#1d2b12",
+  "theme_color": "#1d2b12",
+  "categories": ["entertainment", "kids"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#1d2b12">
+  <meta name="description" content="手のひらにタンポポを咲かせて、息を吹きかけると夢のタンポポ畑へ。カメラと手の検出を使うARアプリ。">
+  <title>タンポポAR</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="css/style.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "./vendor/three/three.module.js",
+      "three/addons/": "./vendor/three/addons/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <video id="cam" playsinline muted autoplay></video>
+  <canvas id="gl"></canvas>
+  <canvas id="debug" hidden></canvas>
+
+  <div id="hint" class="hint" aria-live="polite"></div>
+
+  <div id="controls" class="controls" hidden>
+    <div class="row">
+      <button id="btnSummon" class="btn primary" type="button">
+        <span class="ico">🌼</span><span>タンポポ</span>
+      </button>
+      <button id="btnTalk" class="btn" type="button" aria-label="押しながら『タンポポ』と話す">
+        <span class="ico">🎤</span><span class="lbl">押して話す</span>
+      </button>
+    </div>
+    <div class="row" id="blowRow" hidden>
+      <button id="btnBlow" class="btn primary" type="button">
+        <span class="ico">🌬️</span><span>ふーっ</span>
+      </button>
+      <button id="btnMicBlow" class="btn" type="button" aria-label="押しながらスマホに息を吹きかける">
+        <span class="ico">🎤</span><span class="lbl">押して息を吹く</span>
+      </button>
+    </div>
+    <div class="row" id="dreamRow" hidden>
+      <button id="btnAgain" class="btn primary" type="button"><span class="ico">🌱</span><span>もう一度</span></button>
+      <button id="btnBack" class="btn" type="button"><span class="ico">📷</span><span>カメラに戻る</span></button>
+    </div>
+    <div class="meter" id="meter" hidden><div id="meterBar"></div></div>
+  </div>
+
+  <button id="btnFlip" class="corner" type="button" aria-label="カメラ切り替え" hidden>🔄</button>
+  <button id="btnInstall" class="corner left" type="button" hidden>⬇︎ インストール</button>
+
+  <section id="start" class="start">
+    <div class="card">
+      <h1>タンポポ<span>AR</span></h1>
+      <p class="lead">手のひらにタンポポを咲かせよう</p>
+      <ol>
+        <li>カメラに<b>手のひら</b>を映す</li>
+        <li>「<b>タンポポ</b>」または「<b>ダンディライオン</b>」と言う<br><small>🎤ボタンを押しながら話すか、🌼ボタンを押してもOK</small></li>
+        <li>綿毛になったら<b>息を吹きかける</b><br><small>🎤を押しながらスマホに「ふーっ」、または🌬️ボタン</small></li>
+      </ol>
+      <button id="btnStart" class="btn primary big" type="button" disabled>読み込み中…</button>
+      <p id="loadInfo" class="small"></p>
+    </div>
+  </section>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
