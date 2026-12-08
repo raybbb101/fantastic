@@ -15,7 +15,7 @@ const DEMO = params.has('demo');
 
 const PALM_M = 0.085; // real wrist→middle knuckle length (m)
 const CAM_FOV_LONG = 66; // degrees across the long side of a typical phone camera frame
-const SUN_U = 0.2; // horizontal position of the sun in the panorama (0..1), set by the build
+const SUN_U = 0.15; // horizontal position of the sun in the panorama (0..1), set by the build
 
 // ---------------------------------------------------------------- renderer & scene
 const video = $('cam');
