@@ -8,6 +8,7 @@ import { OrientationCamera } from './orientation.js';
 import { Sparkles, chime, audio, breeze } from './fx.js';
 import { Plant, Flyers, fixMaterials, seedParts } from './plant.js';
 import { Meadow } from './meadow.js';
+import { SunflowerPlant, Sun, fixSunflowerMaterials } from './sunflower.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -17,6 +18,8 @@ const DEMO = params.has('demo');
 const PALM_M = 0.085; // real wrist→middle knuckle length (m)
 const CAM_FOV_LONG = 66; // degrees across the long side of a typical phone camera frame
 const SUN_U = 0.15; // horizontal position of the sun in the panorama (0..1), set by the build
+const SF_SUN_U = 0.667; // the summer sky (sun_rotation 150°)
+const SF_SUN_ELEV = 0.63; // 36°
 
 // ---------------------------------------------------------------- renderer & scene
 const video = $('cam');
@@ -80,12 +83,23 @@ let flyers = null;
 let ambient = null;
 let meadow = null;
 let dreamEnv = null;
+let sfMeadow = null;
+let sfDreamEnv = null;
+let sfAssets = null;
+let sfLoading = null;
+let flower = 'dandelion'; // which flower the current story is about
+let sunObj = null; // the sun you make with your fingers
+let ringHold = 0;
+let ringHand = null;
+let sunHeld = false;
+const handTrail = [];
 let xrSession = null;
 const walk = new THREE.Vector3(); // walking offset in the dream (non-XR)
 const EYE = 1.45;
-let state = 'idle'; // idle | growing | ready | blown | dream
+let state = 'idle'; // idle | growing | ready | blown | sun | thrown | dream
 let stateT = 0;
 let hand = null;
+let hands = [];
 let lastHandSeen = -1e9;
 let mirror = false;
 let facing = 'environment';
@@ -144,6 +158,38 @@ async function loadMeadow() {
   }
 }
 
+async function loadSunflower() {
+  if (sfLoading) return sfLoading;
+  sfLoading = (async () => {
+    const loader = new GLTFLoader();
+    const [seed, sprout, plantG] = await Promise.all(['assets/sf_seed.glb', 'assets/sf_sprout.glb', 'assets/sunflower.glb'].map((f) => loader.loadAsync(f)));
+    for (const g of [seed, sprout, plantG]) fixSunflowerMaterials(g.scene);
+    sfAssets = { sfSeed: seed.scene, sfSprout: sprout.scene, sunflower: plantG.scene };
+    const warm = new SunflowerPlant(sfAssets, sparkles);
+    warm.update(20);
+    scene.add(warm.root);
+    renderer.compile(scene, camera);
+    scene.remove(warm.root);
+    return sfAssets;
+  })();
+  sfLoading.catch((e) => { console.warn('sunflower failed', e); sfLoading = null; });
+  return sfLoading;
+}
+
+async function loadSunMeadow() {
+  try {
+    const tl = new THREE.TextureLoader();
+    const [gltf, grass, billboards, ground, sky] = await Promise.all([
+      new GLTFLoader().loadAsync('assets/sf_meadow.glb'), new GLTFLoader().loadAsync('assets/meadow.glb'),
+      tl.loadAsync('assets/sf_billboards.png'), tl.loadAsync('assets/ground.jpg'), tl.loadAsync('assets/sunsky.jpg'),
+    ]);
+    sfMeadow = new Meadow({ gltf, grassGltf: grass, billboards, ground, sky, species: 'sunflower', sunU: SF_SUN_U, sunElev: SF_SUN_ELEV });
+    sfDreamEnv = pmrem.fromEquirectangular(sky).texture;
+  } catch (e) {
+    console.warn('sunflower meadow failed', e);
+  }
+}
+
 async function boot() {
   try {
     assets = await loadAssets();
@@ -164,7 +210,7 @@ async function boot() {
   startBtn.disabled = false;
   startBtn.textContent = 'はじめる';
   loadInfo.textContent = '';
-  loadMeadow();
+  loadMeadow().then(() => loadSunflower()).then(() => loadSunMeadow()).catch(() => {});
   tracker.init().catch((e) => {
     console.warn('hand tracker failed', e);
     setHint('手の検出を読み込めませんでした。画面の中央にタンポポを出します', 4000);
@@ -256,13 +302,20 @@ function updateAnchor(dt, now) {
 }
 
 // ---------------------------------------------------------------- the story
-function summon(source) {
+async function summon(source, which = 'dandelion') {
   if (!assets) return;
   audio();
   if (state === 'dream') exitDream();
   if (state !== 'idle') return;
+  if (which === 'sunflower' && !sfAssets) {
+    setHint('ひまわりを準備中… 🌻', 3000);
+    state = 'loading';
+    try { await loadSunflower(); } catch (e) { state = 'idle'; setHint('ひまわりを読み込めませんでした', 3000); return; }
+    state = 'idle';
+  }
+  flower = which;
   if (plant) anchor.remove(plant.root);
-  plant = new Plant(assets, sparkles);
+  plant = which === 'sunflower' ? new SunflowerPlant(sfAssets, sparkles) : new Plant(assets, sparkles);
   anchor.add(plant.root);
   anchor.add(contact);
   contact.scale.setScalar(0.0001);
@@ -277,7 +330,11 @@ function summon(source) {
 }
 
 function showRows() {
-  $('blowRow').hidden = !(state === 'ready' || state === 'blown');
+  const sf = flower === 'sunflower';
+  $('blowRow').hidden = sf || !(state === 'ready' || state === 'blown');
+  $('sunRow').hidden = !sf || !(state === 'ready' || state === 'sun');
+  $('btnMakeSun').hidden = state !== 'ready';
+  $('btnThrow').hidden = state !== 'sun';
   $('dreamRow').hidden = state !== 'dream';
   $('btnSummon').parentElement.hidden = state !== 'idle';
 }
@@ -289,7 +346,7 @@ const dirW = new THREE.Vector3();
 let releaseAcc = 0;
 
 function blowUpdate(dt, strength) {
-  if (!plant || !(state === 'ready' || state === 'blown') || strength <= 0) return;
+  if (!plant || flower !== 'dandelion' || !(state === 'ready' || state === 'blown') || strength <= 0) return;
   releaseAcc += dt * strength * 260;
   const n = Math.floor(releaseAcc);
   if (n <= 0) return;
@@ -316,15 +373,164 @@ function blowUpdate(dt, strength) {
   }
 }
 
+// ---------------------------------------------------------------- the sun (sunflower story)
+// point in camera space for a spot on the video, at a depth estimated from a hand's size
+function videoToCamera(nx, ny, sizePx) {
+  let sx = nx * view.vw * view.scale + view.ox;
+  const sy = ny * view.vh * view.scale + view.oy;
+  if (mirror) sx = view.w - sx;
+  const z = THREE.MathUtils.clamp((fDisp * PALM_M) / Math.max(sizePx * view.scale, 1), 0.15, 1.3);
+  return new THREE.Vector3(((sx - view.w / 2) / fDisp) * z, (-(sy - view.h / 2) / fDisp) * z, -z);
+}
+
+function ensureSun() {
+  if (!sunObj) {
+    sunObj = new Sun();
+    scene.add(sunObj.group, sunObj.scan);
+  }
+  return sunObj;
+}
+
+function sunSpotFromButton(out) {
+  // up and to the side of the flower, in front of the camera
+  camera.updateMatrixWorld();
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+  camera.getWorldPosition(out);
+  const toCam = out.sub(anchor.position);
+  const dist = toCam.length();
+  toCam.normalize();
+  return out.copy(anchor.position).addScaledVector(right, Math.min(0.09, dist * 0.22)).addScaledVector(toCam, 0.07).add(new THREE.Vector3(0, 0.1, 0));
+}
+
+function makeSun(pos, radius = 0.024) {
+  const s = ensureSun();
+  s.group.position.copy(pos);
+  s.group.visible = true;
+  s.size = 0.0005;
+  s.target = radius;
+  s.vel = null;
+  s.scanMat.opacity = 0;
+  plant.sunWorld = s.group.position;
+  plant.viewer = camera.position;
+  state = 'sun';
+  stateT = 0;
+  sparkles.emit(pos, 70, { spread: 0.01, speed: 0.14, up: 0.02, life: 1.3, color: [1, 0.8, 0.3] });
+  chime([523.25, 783.99, 1046.5, 1567.98], 0.1, 0.08);
+  if (navigator.vibrate) navigator.vibrate([20, 40, 20]);
+  setHint('太陽ができた！☀️ ひまわりがゆっくり太陽のほうを向くよ', 3500);
+  showRows();
+}
+
+function throwSun(dir) {
+  if (!sunObj || state !== 'sun') return;
+  camera.updateMatrixWorld();
+  const up = new THREE.Vector3(0, 1, 0);
+  camera.getWorldDirection(camFwd);
+  sunObj.vel = (dir || new THREE.Vector3()).clone().add(up.multiplyScalar(2.2)).addScaledVector(camFwd, 1.2);
+  sunHeld = false;
+  state = 'thrown';
+  stateT = 0;
+  chime([659.25, 880, 1174.66, 1567.98, 2093], 0.08, 0.08);
+  if (navigator.vibrate) navigator.vibrate(40);
+  setHint('ぽいっ！ ☀️', 2000);
+  showRows();
+}
+
+const _sp = new THREE.Vector3();
+function sunUpdate(dt, now) {
+  if (flower !== 'sunflower' || !plant) return;
+  // scanning a finger ring (OK sign) held up by the other hand
+  if (state === 'ready' || state === 'sun') {
+    const palmHand = hand;
+    ringHand = hands.find((h) => h.ring && h !== palmHand) || (state === 'ready' ? hands.find((h) => h.ring) : null) || null;
+  } else ringHand = null;
+  const s = (state === 'ready' || state === 'sun') ? ensureSun() : sunObj;
+  if (state === 'ready') {
+    if (ringHand) {
+      ringHold += dt;
+      const p = videoToCamera(ringHand.ringCenter.x, ringHand.ringCenter.y, ringHand.size).applyMatrix4(camera.matrixWorld);
+      s.scan.position.copy(p);
+      const r = Math.max(0.012, (ringHand.ringSize * view.scale / fDisp) * -videoToCamera(0, 0, ringHand.size).z * 0.55);
+      s.scan.scale.setScalar(r);
+      s.scanMat.opacity = Math.min(0.9, ringHold * 2);
+      setHint(ringHold < 1.2 ? 'まるを見つけた… スキャン中 ☀️' : '');
+      if (ringHold > 1.3) { makeSun(p, THREE.MathUtils.clamp(r * 0.9, 0.015, 0.045)); sunHeld = true; }
+    } else {
+      ringHold = Math.max(0, ringHold - dt * 2);
+      s.scanMat.opacity = Math.max(0, s.scanMat.opacity - dt * 3);
+    }
+  }
+  if (state === 'sun') {
+    s.scanMat.opacity = Math.max(0, s.scanMat.opacity - dt * 3);
+    // the sun stays in the finger ring while you hold it
+    const h = ringHand || (sunHeld ? nearestHand(s.group.position) : null);
+    if (h) {
+      const c = h.ring ? h.ringCenter : h.palm;
+      const p = videoToCamera(c.x, c.y, h.size).applyMatrix4(camera.matrixWorld);
+      s.group.position.lerp(p, 1 - Math.exp(-dt * 12));
+      sunHeld = true;
+      // throw: a quick upward flick of that hand
+      handTrail.push({ t: now, y: c.y, x: c.x });
+      while (handTrail.length && now - handTrail[0].t > 180) handTrail.shift();
+      if (handTrail.length > 2 && stateT > 1.2) {
+        const a = handTrail[0], b = handTrail[handTrail.length - 1];
+        const vy = (b.y - a.y) / Math.max(0.03, (b.t - a.t) / 1000);
+        if (vy < -1.4) {
+          const vx = (b.x - a.x) / Math.max(0.03, (b.t - a.t) / 1000) * (mirror ? -1 : 1);
+          camera.updateMatrixWorld();
+          const side = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion).multiplyScalar(THREE.MathUtils.clamp(vx, -1, 1));
+          handTrail.length = 0;
+          throwSun(side);
+        }
+      }
+    } else handTrail.length = 0;
+    if (stateT > 2.5 && state === 'sun') setHint(hands.length ? '太陽を空へ「ぽい」っと投げて！ 手をすばやく上へ 🙌（または🙌ボタン）' : '🙌ボタンで太陽を空へ投げてね');
+  }
+  if (s && s.group.visible) s.update(dt, camera);
+  if (state === 'thrown') {
+    if (stateT > 2.4) enterDream();
+  }
+}
+
+function nearestHand(worldPos) {
+  if (!hands.length) return null;
+  camera.updateMatrixWorld();
+  _sp.copy(worldPos).applyMatrix4(camera.matrixWorldInverse);
+  let best = null, bd = 0.12;
+  for (const h of hands) {
+    if (h === hand && hands.length > 1) continue;
+    const c = h.ring ? h.ringCenter : h.palm;
+    const p = videoToCamera(c.x, c.y, h.size);
+    const d = p.distanceTo(_sp);
+    if (d < bd) { bd = d; best = h; }
+  }
+  return best;
+}
+
+function clearSun() {
+  if (!sunObj) return;
+  sunObj.group.visible = false;
+  sunObj.scanMat.opacity = 0;
+  sunObj.vel = null;
+  ringHold = 0;
+  sunHeld = false;
+}
+
 function enterDream() {
   state = 'dream';
   stateT = 0;
   dream = 0;
   walk.set(0, 0, 0);
-  if (meadow) {
-    camera.getWorldPosition(_v);
-    meadow.show(scene, new THREE.Vector3(_v.x, _v.y - EYE, _v.z));
-    scene.fog = meadow.fog;
+  const m = curMeadow();
+  camera.getWorldPosition(_v);
+  if (m) {
+    m.show(scene, new THREE.Vector3(_v.x, _v.y - EYE, _v.z), dreamYaw(m));
+    scene.fog = m.fog;
+    if (flower === 'sunflower') sun.position.copy(m.sunDir).multiplyScalar(10);
+  }
+  if (flower === 'sunflower') {
+    clearSun();
+    sparkles.emit(_v.clone().add(new THREE.Vector3(0, 0.6, 0)), 120, { spread: 1.5, speed: 0.4, up: 0.3, life: 2.5, color: [1, 0.85, 0.4] });
   }
   breeze(true);
   chime([523.25, 659.25, 783.99, 1046.5, 1318.5], 0.16, 0.07);
@@ -334,12 +540,26 @@ function enterDream() {
   }
 }
 
+// the sunflower field turns so the flowers face you (the sun is behind you)
+function dreamYaw(m) {
+  if (m.species !== 'sunflower') return 0;
+  camera.getWorldDirection(camFwd);
+  const want = Math.atan2(-camFwd.z, -camFwd.x);
+  const have = Math.atan2(m.sunLocal.z, m.sunLocal.x);
+  return have - want + 0.5; // a little to the side, so it is not straight behind
+}
+
+function curMeadow() { return flower === 'sunflower' ? sfMeadow : meadow; }
+
 function exitDream() {
   if (xrSession) { xrSession.end().catch(() => {}); }
   state = 'idle';
   stateT = 0;
   dream = 0;
   if (meadow) meadow.hide(scene);
+  if (sfMeadow) sfMeadow.hide(scene);
+  clearSun();
+  sun.position.set(Math.cos(SUN_U * Math.PI * 2), 0.35, Math.sin(SUN_U * Math.PI * 2));
   scene.fog = null;
   walk.set(0, 0, 0);
   camera.position.set(0, 0, 0);
@@ -369,14 +589,16 @@ async function enterXR() {
     await renderer.xr.setSession(session);
     xrSession = session;
     video.style.opacity = 0;
-    if (meadow) meadow.show(scene, new THREE.Vector3(0, 0, 0));
+    const m = curMeadow();
+    if (m) m.show(scene, new THREE.Vector3(0, 0, 0), m.group.rotation.y);
     flyers.clear();
     setHint('歩いたり、しゃがんだりして近づいてみてね 🚶', 5000);
     session.addEventListener('end', () => {
       xrSession = null;
-      if (state === 'dream' && meadow) {
+      const m = curMeadow();
+      if (state === 'dream' && m) {
         camera.getWorldPosition(_v);
-        meadow.show(scene, new THREE.Vector3(_v.x, _v.y - EYE, _v.z));
+        m.show(scene, new THREE.Vector3(_v.x, _v.y - EYE, _v.z), m.group.rotation.y);
       }
     });
   } catch (e) {
@@ -398,7 +620,7 @@ function spawnAmbient(n, center) {
 
 // ---------------------------------------------------------------- input
 const voice = new Voice({
-  onKeyword: (t) => summon(t.trim().slice(0, 12)),
+  onKeyword: (t, which) => summon(t.trim().slice(0, 12), which || 'dandelion'),
   onState: (s, t) => {
     if (s === 'heard' && t) setHint(`🎤 「${t}」`, 1500);
     if (s === 'error' && t !== 'aborted' && t !== 'no-speech') setHint('音声認識が使えませんでした。🌼ボタンを押してね', 3000);
@@ -415,14 +637,22 @@ function hold(el, down, up) {
   el.addEventListener('contextmenu', (e) => e.preventDefault());
 }
 
-$('btnSummon').addEventListener('click', () => summon());
+$('btnSummon').addEventListener('click', () => summon(null, 'dandelion'));
+$('btnSunflower').addEventListener('click', () => summon(null, 'sunflower'));
+$('btnMakeSun').addEventListener('click', () => {
+  if (state !== 'ready' || flower !== 'sunflower') return;
+  const p = sunSpotFromButton(new THREE.Vector3());
+  camera.getWorldPosition(_v);
+  makeSun(p, THREE.MathUtils.clamp(p.distanceTo(_v) * 0.055, 0.006, 0.024));
+});
+$('btnThrow').addEventListener('click', () => throwSun());
 hold($('btnTalk'), () => {
   audio();
   if (!voice.supported) {
     setHint('このブラウザは音声認識に対応していません。🌼ボタンを押してね', 3500);
     return;
   }
-  setHint('🎤 聞いています…「タンポポ」と言ってね', 4000);
+  setHint('🎤 聞いています…「タンポポ」か「ひまわり」と言ってね', 4000);
   voice.start();
 }, () => voice.stop());
 
@@ -436,7 +666,7 @@ hold($('btnMicBlow'), async () => {
     setHint('マイクを使えませんでした。🌬️ボタンを押してね', 3000);
   }
 }, () => { breath.stop(); $('meter').hidden = true; });
-$('btnAgain').addEventListener('click', () => { exitDream(); summon(); });
+$('btnAgain').addEventListener('click', () => { const f = flower; exitDream(); summon(null, f); });
 $('btnBack').addEventListener('click', () => exitDream());
 $('btnWalk').addEventListener('click', () => enterXR());
 {
@@ -515,16 +745,34 @@ const dctx = $('debug').getContext('2d');
 if (DEBUG) $('debug').hidden = false;
 function drawDebug() {
   dctx.clearRect(0, 0, view.w, view.h);
-  if (!hand) return;
-  dctx.fillStyle = '#0f0';
-  for (const p of hand.points) {
-    const x = p.x * view.vw * view.scale + view.ox;
-    const y = p.y * view.vh * view.scale + view.oy;
-    dctx.fillRect(x - 3, y - 3, 6, 6);
+  for (const h of hands) {
+    dctx.fillStyle = h.ring ? '#fc0' : h === hand ? '#0f0' : '#0af';
+    for (const p of h.points) {
+      const x = p.x * view.vw * view.scale + view.ox;
+      const y = p.y * view.vh * view.scale + view.oy;
+      dctx.fillRect(x - 3, y - 3, 6, 6);
+    }
   }
 }
 
 // ---------------------------------------------------------------- main loop
+// the hand holding the flower: an open hand that is not making the ring, nearest to where the flower is
+function pickPalm(list) {
+  if (!list.length) return null;
+  let cands = list.filter((h) => !h.ring);
+  if (!cands.length) cands = (state === 'idle' || state === 'growing') ? list : [];
+  if (!cands.length) return null;
+  if (cands.length === 1 || !anchorInit) return cands.sort((a, b) => b.size - a.size)[0];
+  camera.updateMatrixWorld();
+  _sp.copy(anchor.position).applyMatrix4(camera.matrixWorldInverse);
+  let best = cands[0], bd = 1e9;
+  for (const h of cands) {
+    const d = palmToCamera(h).distanceTo(_sp);
+    if (d < bd) { bd = d; best = h; }
+  }
+  return best;
+}
+
 const clock = new THREE.Timer();
 let fakeT = 0;
 function viewPosition(out) {
@@ -546,9 +794,11 @@ function frame() {
   if (started && state !== 'dream') {
     if (DEMO) {
       fakeT += dt;
-      hand = { palm: { x: 0.5 + Math.sin(fakeT * 0.5) * 0.03, y: 0.68 }, size: 300 / view.scale, points: [] };
+      hand = { palm: { x: 0.5 + Math.sin(fakeT * 0.5) * 0.03, y: 0.68 }, size: 300 / view.scale, points: [], open: true };
+      hands = [hand];
     } else {
-      hand = tracker.ready ? tracker.detect(video, now) : null;
+      hands = tracker.ready ? tracker.detect(video, now) : [];
+      hand = pickPalm(hands);
     }
   }
   if (DEBUG) drawDebug();
@@ -570,7 +820,7 @@ function frame() {
   stateT += dt;
 
   // story progression
-  if (plant && (state === 'growing' || state === 'ready' || state === 'blown')) {
+  if (plant && (state === 'growing' || state === 'ready' || state === 'blown' || state === 'sun' || state === 'thrown')) {
     plant.update(dt);
     contact.scale.setScalar(0.02 + 0.09 * Math.min(1, plant.t / 9));
     if (state === 'growing') {
@@ -584,7 +834,9 @@ function frame() {
       }
     }
   }
-  if (state === 'ready') setHint('息を吹きかけて！🎤を押しながらスマホに「ふーっ」、または🌬️ボタン');
+  if (state === 'ready' && flower === 'dandelion') setHint('息を吹きかけて！🎤を押しながらスマホに「ふーっ」、または🌬️ボタン');
+  if (state === 'ready' && flower === 'sunflower' && ringHold <= 0) setHint('もう片方の手の指で「まる」（OKサイン）を作ってカメラにかざしてね ☀️');
+  sunUpdate(dt, now);
 
   // blowing
   const micStrength = breath.update(dt);
@@ -610,27 +862,33 @@ function frame() {
   if (state === 'dream') {
     dream = Math.min(1, dream + dt / 3.5);
     const e = dream * dream * (3 - 2 * dream);
-    if (meadow) meadow.update(dt, t, _v2, xrSession ? 1 : e);
+    const m = curMeadow();
+    if (m) m.update(dt, t, _v2, xrSession ? 1 : e);
     video.style.opacity = String(xrSession ? 0 : 1 - e);
     if (plant) {
       anchor.scale.setScalar(Math.max(0.0001, 1 - e));
       if (e >= 1) { anchor.visible = false; anchor.scale.setScalar(1); }
     }
-    if (dreamEnv && e > 0.5 && scene.environment !== dreamEnv) scene.environment = dreamEnv;
-    hemi.color.set(0xfff0dc);
-    hemi.groundColor.set(0x5a7a32);
-    hemi.intensity = 1.1;
-    sun.color.set(0xffdcae);
-    sun.intensity = 2.6;
-    renderer.toneMappingExposure = 1.05;
-    if (ambient.items.length < 380 && Math.random() < 0.6) spawnAmbient(3, _v2);
-    ambient.update(dt, t, _v2, { radius: 7, swirl: 0.12, floor: -0.8, ceil: 2.5 });
-    if (stateT > 2 && stateT < 9) setHint(orient.has ? '夢のタンポポ畑へようこそ 🌼 見回したり、画面を上下にドラッグして近づいてね' : '夢のタンポポ畑へようこそ 🌼 ドラッグで見回し、上下で前後に歩けます');
+    const sf = flower === 'sunflower';
+    const env = sf ? sfDreamEnv : dreamEnv;
+    if (env && e > 0.5 && scene.environment !== env) scene.environment = env;
+    hemi.color.set(sf ? 0xf4f6ff : 0xfff0dc);
+    hemi.groundColor.set(sf ? 0x6a7a2a : 0x5a7a32);
+    hemi.intensity = sf ? 1.0 : 1.1;
+    sun.color.set(sf ? 0xfff2d8 : 0xffdcae);
+    sun.intensity = sf ? 3.0 : 2.6;
+    renderer.toneMappingExposure = sf ? 1.0 : 1.05;
+    if (!sf) {
+      if (ambient.items.length < 380 && Math.random() < 0.6) spawnAmbient(3, _v2);
+      ambient.update(dt, t, _v2, { radius: 7, swirl: 0.12, floor: -0.8, ceil: 2.5 });
+    }
+    const place = sf ? '夢のひまわり畑へようこそ 🌻' : '夢のタンポポ畑へようこそ 🌼';
+    if (stateT > 2 && stateT < 9) setHint(orient.has ? place + ' 見回したり、画面を上下にドラッグして近づいてね' : place + ' ドラッグで見回し、上下で前後に歩けます');
     else if (stateT >= 9) setHint('');
   } else if (state === 'idle' && started) {
     if (!hand && !DEMO && tracker.ready) setHint('手のひらをカメラに映してね ✋');
     else if (!tracker.ready && !DEMO) setHint('手の検出を準備中… 🌼ボタンでも始められます');
-    else setHint('「タンポポ」と言うか、🌼ボタンを押してね（🎤は押しながら話す）');
+    else setHint('「タンポポ」「ひまわり」と言うか、🌼🌻ボタンを押してね（🎤は押しながら話す）');
   } else if (state === 'growing' && !hand && !DEMO && now - lastHandSeen > 1500 && plant && plant.t > 3) {
     setHint('手のひらをカメラに映し続けてね ✋', 1200);
   }
@@ -646,4 +904,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 }
 
 // expose for testing
-window.__tanpopo = { orient, get meadow() { return meadow; }, summon, enterDream, get meadowReady() { return !!meadow; }, walk, get trackerReady() { return tracker.ready; }, get state() { return state; }, blow: (s = 1) => { buttonBlow = s; } };
+window.__tanpopo = { orient, get sfMeadow() { return sfMeadow; }, get sfReady() { return !!sfMeadow && !!sfAssets; }, makeSunBtn: () => $('btnMakeSun').click(), throwSun: () => throwSun(), get plant() { return plant; }, setHands: (h) => { hands = h; }, get meadow() { return meadow; }, summon, enterDream, get meadowReady() { return !!meadow; }, walk, get trackerReady() { return tracker.ready; }, get state() { return state; }, blow: (s = 1) => { buttonBlow = s; } };

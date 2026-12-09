@@ -3,8 +3,14 @@
 
 const KEYWORD = /(たんぽぽ|タンポポ|蒲公英|ﾀﾝﾎﾟﾎﾟ|たんぽ|タンポ|だんでぃ?らいおん|ダンディ?ライオン|ダンデライオン|ダンデライアン|dandelion|dandy ?lion|tanpopo)/i;
 
-export function matchesKeyword(text) {
-  return KEYWORD.test(text.replace(/\s+/g, ' '));
+const SUNFLOWER = /(ひまわり|ヒマワリ|向日葵|ﾋﾏﾜﾘ|ひまわ|サンフラワー|sunflower|sun flower|himawari)/i;
+
+/** which flower was named: 'dandelion' | 'sunflower' | null */
+export function matchFlower(text) {
+  const t = text.replace(/\s+/g, ' ');
+  if (SUNFLOWER.test(t)) return 'sunflower';
+  if (KEYWORD.test(t)) return 'dandelion';
+  return null;
 }
 
 export class Voice {
@@ -31,9 +37,10 @@ export class Voice {
         for (let k = 0; k < res.length; k++) {
           const t = res[k].transcript || '';
           this.onState('heard', t);
-          if (!this.fired && matchesKeyword(t)) {
+          const f = matchFlower(t);
+          if (!this.fired && f) {
             this.fired = true;
-            this.onKeyword(t);
+            this.onKeyword(t, f);
             this.stop();
             return;
           }

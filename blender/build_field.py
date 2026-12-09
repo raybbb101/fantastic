@@ -20,7 +20,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BUILD = os.path.join(HERE, "build")
 CAM_H = 0.8
-SKY = os.environ.get("FIELD_MODE") == "sky"  # backdrop only: nothing closer than NEAR_CUT
+MODE = os.environ.get("FIELD_MODE", "")
+SUNF = MODE == "sunsky"  # sunflower summer backdrop
+SKY = MODE in ("sky", "sunsky")  # backdrop only: nothing closer than NEAR_CUT
+SUN_ROT = math.radians(150) if SUNF else math.radians(-30)
 NEAR_CUT = 24.0
 if SKY:
     CAM_H = 1.5
@@ -279,6 +282,26 @@ def floating_seeds(seed_me, m):
         bpy.context.scene.collection.objects.link(o)
 
 
+def sunflower_field():
+    import sflib
+    sm = sflib.mats()
+    cols = []
+    for i in range(2):
+        c = bpy.data.collections.new(f"VSun{i}")
+        root = sflib.build_sunflower(sm, random.Random(300 + i), lod=True, n_leaves=7, prefix=f"S{i}_")
+        move_tree(root, c)
+        cols.append(c)
+    face = math.pi - SUN_ROT  # head faces -Y locally; turn it towards the sun
+    n = 0
+    for i in range(14000):
+        d = NEAR_CUT + 110 * (rng.random() ** 1.3)
+        a = rng.uniform(0, 2 * math.pi)
+        x, y = d * math.cos(a), d * math.sin(a)
+        instance(rng.choice(cols), (x, y, terrain_z(x, y) - 0.01), face + rng.uniform(-0.35, 0.35), rng.uniform(3.0, 3.8), f"SF{n}")
+        n += 1
+    print("sunflowers", n)
+
+
 def world():
     sc = bpy.context.scene
     w = bpy.data.worlds.new("Sky")
@@ -291,8 +314,8 @@ def world():
         sky.sky_type = "MULTIPLE_SCATTERING"
     except Exception:
         sky.sky_type = "NISHITA"
-    sky.sun_elevation = math.radians(13)
-    sky.sun_rotation = math.radians(-30)
+    sky.sun_elevation = math.radians(36 if SUNF else 13)
+    sky.sun_rotation = SUN_ROT
     sky.sun_size = math.radians(2.5)
     sky.altitude = 200
     sky.air_density = 1.2
@@ -331,7 +354,7 @@ def world():
     cloud.data_type = "RGBA"
     nt.links.new(mul.outputs[0], cloud.inputs[0])
     nt.links.new(sky.outputs[0], cloud.inputs[6])
-    cloud.inputs[7].default_value = (2.2, 1.45, 1.35, 1)  # sun-lit pink-gold cloud colour
+    cloud.inputs[7].default_value = (3.2, 3.1, 3.0, 1) if SUNF else (2.2, 1.45, 1.35, 1)  # cloud colour
     nt.links.new(cloud.outputs[2], bg.inputs[0])
     bg.inputs[1].default_value = 1.0
     return sky
@@ -398,7 +421,7 @@ def render(width, samples):
     sc.render.image_settings.file_format = "OPEN_EXR"
     sc.render.image_settings.color_depth = "16"
     sc.render.image_settings.color_mode = "RGBA"
-    sc.render.filepath = os.path.join(BUILD, "sky_raw.exr" if SKY else "field_raw.exr")
+    sc.render.filepath = os.path.join(BUILD, MODE + "_raw.exr" if SKY else "field_raw.exr")
     bpy.ops.render.render(write_still=True)
 
 
@@ -408,9 +431,12 @@ def main():
     dlib.reset()
     m = dlib.mats()
     ground(m)
-    flowers, clocks, seed_me = make_variants(m)
-    scatter(flowers, clocks)
-    floating_seeds(seed_me, m)
+    if SUNF:
+        sunflower_field()
+    else:
+        flowers, clocks, seed_me = make_variants(m)
+        scatter(flowers, clocks)
+        floating_seeds(seed_me, m)
     world()
     camera()
     compositor()

@@ -21,8 +21,9 @@ def aces(x):
 
 def main():
     exposure = float(sys.argv[-1]) if sys.argv[-1].replace(".", "").replace("-", "").isdigit() else 0.0
-    SKY = os.environ.get("FIELD_MODE") == "sky"
-    img = bpy.data.images.load(os.path.join(HERE, "build", "sky_raw.exr" if SKY else "field_raw.exr"))
+    MODE = os.environ.get("FIELD_MODE", "")
+    SKY = MODE in ("sky", "sunsky")
+    img = bpy.data.images.load(os.path.join(HERE, "build", MODE + "_raw.exr" if SKY else "field_raw.exr"))
     w, h = img.size
     px = np.array(img.pixels[:], dtype=np.float32).reshape(h, w, 4)[::-1]
     rgb, mist = px[..., :3], np.clip(px[..., 3], 0, 1)
@@ -56,7 +57,7 @@ def main():
     out = np.clip(g + (out - g) * sat, 0, 1)
     im = Image.fromarray((out * 255 + 0.5).astype(np.uint8), "RGB")
     os.makedirs(os.path.join(ROOT, "assets"), exist_ok=True)
-    p = os.path.join(ROOT, "assets", "sky.jpg" if SKY else "field.jpg")
+    p = os.path.join(ROOT, "assets", MODE + ".jpg" if SKY else "field.jpg")
     im.save(p, quality=86, optimize=True, progressive=True)
     if not SKY:
         im.resize((1024, 512), Image.LANCZOS).save(os.path.join(ROOT, "assets", "field_small.jpg"), quality=82)

@@ -83,10 +83,10 @@ class Instanced {
 }
 
 // ---------------------------------------------------------------- far cards
-const BB_W = 0.235 * 384 / 1024;
-const BB_H = 0.235;
+const DANDELION_BB = { w: 0.235 * 384 / 1024, h: 0.235 };
+const SUNFLOWER_BB = { w: 0.36, h: 0.72 };
 
-function billboardMaterial(tex, fog) {
+function billboardMaterial(tex, fog, bb, frontBack) {
   return new THREE.ShaderMaterial({
     uniforms: {
       ...wind,
@@ -95,8 +95,9 @@ function billboardMaterial(tex, fog) {
       uFogNear: { value: fog.near },
       uFogFar: { value: fog.far },
       uTint: { value: new THREE.Color(1, 0.97, 0.92) },
-      uHeight: { value: BB_H },
-      uAmp: { value: 0.035 },
+      uHeight: { value: bb.h },
+      uAmp: { value: frontBack ? 0.02 : 0.035 },
+      uFrontBack: { value: frontBack ? 1 : 0 },
     },
     vertexShader: /* glsl */ `
 ${WIND_GLSL}
@@ -105,14 +106,18 @@ varying vec2 vUv;
 varying float vFog;
 uniform float uFogNear;
 uniform float uFogFar;
+uniform float uFrontBack;
 void main() {
   vec3 ip = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
+  // plants that face one way (sunflowers): show the back card when seen from behind
+  vec3 face = mat3(modelMatrix) * instanceMatrix[2].xyz;
+  float back = uFrontBack * step(dot(face.xz, cameraPosition.xz - ip.xz), 0.0);
   float sc = length(instanceMatrix[0].xyz);
   vec3 right = normalize(vec3(viewMatrix[0][0], 0.0, viewMatrix[2][0]));
   float h = position.y / uHeight;
   float g = growOf(ip);
   vec3 wp = ip + right * position.x * sc * mix(0.2, 1.0, g) + vec3(0.0, position.y * sc * g, 0.0) + windOffset(ip, h) * sc;
-  vUv = vec2((uv.x + aCell) * 0.25, uv.y);
+  vUv = vec2((uv.x + aCell + back) * 0.25, uv.y);
   vec4 mv = viewMatrix * vec4(wp, 1.0);
   vFog = smoothstep(uFogNear, uFogFar, -mv.z);
   gl_Position = projectionMatrix * mv;
@@ -138,10 +143,20 @@ void main() {
 
 // ---------------------------------------------------------------- meadow
 export class Meadow {
-  constructor({ gltf, billboards, ground, sky }) {
+  /**
+   * species 'dandelion' (default) uses meadow.glb; 'sunflower' uses sf_meadow.glb for the flowers and
+   * borrows the grass from meadow.glb (grassGltf). sunU = where the sun is in the sky panorama (0..1).
+   */
+  constructor({ gltf, billboards, ground, sky, species = 'dandelion', grassGltf = null, sunU = 0.15, sunElev = 0.35 }) {
+    this.species = species;
+    const SF = species === 'sunflower';
     this.group = new THREE.Group();
     this.group.visible = false;
-    const fogColor = new THREE.Color(0xf1ead0);
+    // direction to the sun (local to the meadow; rotated with it in show())
+    const su = sunU * Math.PI * 2;
+    this.sunLocal = new THREE.Vector3(Math.cos(su), Math.tan(sunElev), Math.sin(su)).normalize();
+    this.sunDir = this.sunLocal.clone();
+    const fogColor = new THREE.Color(SF ? 0xe4e2bd : 0xf1ead0);
     this.fog = new THREE.Fog(fogColor, 10, 40);
 
     // sky backdrop (Blender panorama of the far meadow and the evening sky)
@@ -171,44 +186,63 @@ export class Meadow {
 
     // Blender meshes
     const pick = (n) => gltf.scene.getObjectByName(n);
-    for (const n of ['ClockPlant', 'FlowerPlant', 'Rosette', 'GrassClump']) {
-      pick(n).traverse((o) => {
-        if (!o.isMesh) return;
-        const m = o.material;
-        m.side = THREE.DoubleSide;
-        if (m.name === 'Pappus') {
-          m.transparent = true;
-          m.depthWrite = false;
-          m.alphaTest = 0.02;
-          m.envMapIntensity = 0.5;
-        } else if (m.map && m.name !== 'Stem' && m.name !== 'Achene' && m.name !== 'Receptacle') {
-          m.transparent = false;
-          m.depthWrite = true;
-          m.alphaTest = 0.5;
-          m.alphaToCoverage = true;
-        }
-      });
-    }
-    this.clocks = new Instanced(partsOf(pick('ClockPlant')), 48, 0.2, 0.035, this.group);
-    this.flowers = new Instanced(partsOf(pick('FlowerPlant')), 60, 0.17, 0.035, this.group);
-    this.rosettes = new Instanced(partsOf(pick('Rosette')), 400, 0.1, 0.008, this.group);
-    this.grass = new Instanced(partsOf(pick('GrassClump')), 6500, 0.25, 0.06, this.group);
-
-    // layout (deterministic)
+    const fixMat = (root) => root.traverse((o) => {
+      if (!o.isMesh) return;
+      const m = o.material;
+      m.side = THREE.DoubleSide;
+      if (m.name === 'Pappus') {
+        m.transparent = true;
+        m.depthWrite = false;
+        m.alphaTest = 0.02;
+        m.envMapIntensity = 0.5;
+      } else if (m.map && !['Stem', 'Achene', 'Receptacle', 'SfStem', 'SfDisc'].includes(m.name)) {
+        m.transparent = false;
+        m.depthWrite = true;
+        m.alphaTest = 0.5;
+        m.alphaToCoverage = true;
+      }
+      if (m.name === 'SfPetal') { m.emissive = new THREE.Color(0x3a1c00); m.emissiveMap = m.map; }
+    });
+    const grassRoot = (grassGltf || gltf).scene.getObjectByName('GrassClump');
+    fixMat(grassRoot);
     let s = 12345;
     const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647);
-    this.plants = [];
-    for (let i = 0; i < 3200; i++) {
-      const d = 1.0 + 28 * Math.pow(rnd(), 1.15);
-      const a = rnd() * Math.PI * 2;
-      this.plants.push({
-        x: Math.cos(a) * d, z: Math.sin(a) * d, yaw: rnd() * 6.283,
-        scale: 3.0 + rnd() * 1.7, clock: rnd() < 0.58, cell: 0,
-      });
-    }
-    for (const p of this.plants) p.cell = p.clock ? (rnd() < 0.5 ? 0 : 1) : (rnd() < 0.5 ? 2 : 3);
     const M = (x, z, yaw, sc) => new THREE.Matrix4().compose(
       new THREE.Vector3(x, 0, z), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yaw), new THREE.Vector3(sc, sc, sc));
+    this.plants = [];
+    if (SF) {
+      fixMat(pick('SunflowerPlant'));
+      this.sunflowers = new Instanced(partsOf(pick('SunflowerPlant')), 110, 0.62, 0.02, this.group);
+      // a field in rows, every head turned to the sun
+      const faceYaw = Math.atan2(this.sunLocal.x, this.sunLocal.z);
+      const rowDir = faceYaw + Math.PI / 2;
+      const cr = Math.cos(rowDir), sr = Math.sin(rowDir);
+      for (let i = -38; i <= 38; i++) {
+        for (let j = -60; j <= 60; j++) {
+          if (rnd() < 0.12) continue;
+          const u = i * 0.72 + (rnd() - 0.5) * 0.25, v = j * 0.46 + (rnd() - 0.5) * 0.2;
+          const x = u * cr - v * sr, z = u * sr + v * cr;
+          const d = Math.hypot(x, z);
+          if (d < 1.1 || d > 27) continue;
+          this.plants.push({ x, z, yaw: faceYaw + (rnd() - 0.5) * 0.5, scale: 2.2 + rnd() * 0.75, cell: rnd() < 0.5 ? 0 : 2 });
+        }
+      }
+    } else {
+      for (const n of ['ClockPlant', 'FlowerPlant', 'Rosette']) fixMat(pick(n));
+      this.clocks = new Instanced(partsOf(pick('ClockPlant')), 48, 0.2, 0.035, this.group);
+      this.flowers = new Instanced(partsOf(pick('FlowerPlant')), 60, 0.17, 0.035, this.group);
+      this.rosettes = new Instanced(partsOf(pick('Rosette')), 400, 0.1, 0.008, this.group);
+      for (let i = 0; i < 3200; i++) {
+        const d = 1.0 + 28 * Math.pow(rnd(), 1.15);
+        const a = rnd() * Math.PI * 2;
+        this.plants.push({
+          x: Math.cos(a) * d, z: Math.sin(a) * d, yaw: rnd() * 6.283,
+          scale: 3.0 + rnd() * 1.7, clock: rnd() < 0.58, cell: 0,
+        });
+      }
+      for (const p of this.plants) p.cell = p.clock ? (rnd() < 0.5 ? 0 : 1) : (rnd() < 0.5 ? 2 : 3);
+    }
+    this.grass = new Instanced(partsOf(grassRoot), 6500, 0.25, 0.06, this.group);
     for (const p of this.plants) p.m = M(p.x, p.z, p.yaw, p.scale);
     const grass = [];
     for (let i = 0; i < 6500; i++) {
@@ -221,10 +255,11 @@ export class Meadow {
     // far cards
     billboards.colorSpace = THREE.SRGBColorSpace;
     billboards.anisotropy = 4;
-    const bgeo = new THREE.PlaneGeometry(BB_W, BB_H).translate(0, BB_H / 2, 0);
+    const bb = SF ? SUNFLOWER_BB : DANDELION_BB;
+    const bgeo = new THREE.PlaneGeometry(bb.w, bb.h).translate(0, bb.h / 2, 0);
     this.cellAttr = new THREE.InstancedBufferAttribute(new Float32Array(this.plants.length), 1);
     bgeo.setAttribute('aCell', this.cellAttr);
-    this.cards = new THREE.InstancedMesh(bgeo, billboardMaterial(billboards, this.fog), this.plants.length);
+    this.cards = new THREE.InstancedMesh(bgeo, billboardMaterial(billboards, this.fog, bb, SF), this.plants.length);
     this.cards.frustumCulled = false;
     this.group.add(this.cards);
     this.lodT = 1e9;
@@ -233,10 +268,12 @@ export class Meadow {
 
   /** chooses full geometry for the nearest plants, cards for the rest */
   updateLOD(viewLocal) {
-    const near = { c: [], f: [], r: [] };
+    const near = { c: [], f: [], r: [], s: [] };
     const sorted = this.plants.map((p) => [Math.hypot(p.x - viewLocal.x, p.z - viewLocal.z), p]).sort((a, b) => a[0] - b[0]);
     let k = 0;
+    const SF = this.species === 'sunflower';
     for (const [d, p] of sorted) {
+      if (SF && d < 9 && near.s.length < 110) { near.s.push(p.m); continue; }
       if (d < 12 && near.r.length < 400) near.r.push(p.m);
       if (d < 8 && p.clock && near.c.length < 48) { near.c.push(p.m); continue; }
       if (d < 8 && !p.clock && near.f.length < 60) { near.f.push(p.m); continue; }
@@ -247,13 +284,17 @@ export class Meadow {
     this.cards.count = k;
     this.cards.instanceMatrix.needsUpdate = true;
     this.cellAttr.needsUpdate = true;
+    if (SF) { this.sunflowers.set(near.s); return; }
     this.clocks.set(near.c);
     this.flowers.set(near.f);
     this.rosettes.set(near.r);
   }
 
-  show(scene, at) {
+  /** yaw turns the whole place (sky included) around the viewer */
+  show(scene, at, yaw = 0) {
     this.group.position.copy(at);
+    this.group.rotation.y = this.sky.rotation.y = yaw;
+    this.sunDir.copy(this.sunLocal).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
     scene.add(this.group, this.sky);
     this.group.visible = this.sky.visible = true;
     wind.uCenter.value.copy(at);
@@ -275,7 +316,8 @@ export class Meadow {
     this.lodT += dt;
     if (this.lodT > 0.4) {
       this.lodT = 0;
-      this.updateLOD(new THREE.Vector3().copy(viewPos).sub(this.group.position));
+      this.group.updateMatrixWorld();
+      this.updateLOD(this.group.worldToLocal(new THREE.Vector3().copy(viewPos)));
     }
   }
 }
