@@ -7,6 +7,7 @@ import { BreathDetector } from './breath.js';
 import { OrientationCamera } from './orientation.js';
 import { Sparkles, chime, audio, breeze } from './fx.js';
 import { Plant, Flyers, fixMaterials, seedParts } from './plant.js';
+import { Meadow } from './meadow.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -26,6 +27,7 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NeutralToneMapping;
 renderer.toneMappingExposure = 1.0;
 renderer.setClearColor(0x000000, 0);
+renderer.xr.enabled = true;
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 200);
@@ -76,8 +78,11 @@ let assets = null;
 let plant = null;
 let flyers = null;
 let ambient = null;
-let dreamSphere = null;
+let meadow = null;
 let dreamEnv = null;
+let xrSession = null;
+const walk = new THREE.Vector3(); // walking offset in the dream (non-XR)
+const EYE = 1.45;
 let state = 'idle'; // idle | growing | ready | blown | dream
 let stateT = 0;
 let hand = null;
@@ -124,6 +129,21 @@ async function loadAssets() {
   return { seed: seedScene, sprout: gl[1].scene, dandelion: gl[2].scene, seedParts: seedParts(seedScene) };
 }
 
+async function loadMeadow() {
+  try {
+    const tl = new THREE.TextureLoader();
+    const [gltf, billboards, ground, sky] = await Promise.all([
+      new GLTFLoader().loadAsync('assets/meadow.glb'),
+      tl.loadAsync('assets/billboards.png'), tl.loadAsync('assets/ground.jpg'), tl.loadAsync('assets/sky.jpg'),
+    ]);
+    meadow = new Meadow({ gltf, billboards, ground, sky });
+    dreamEnv = pmrem.fromEquirectangular(sky).texture;
+    sun.position.set(Math.cos(SUN_U * Math.PI * 2), 0.35, Math.sin(SUN_U * Math.PI * 2));
+  } catch (e) {
+    console.warn('meadow failed', e);
+  }
+}
+
 async function boot() {
   try {
     assets = await loadAssets();
@@ -144,6 +164,7 @@ async function boot() {
   startBtn.disabled = false;
   startBtn.textContent = 'はじめる';
   loadInfo.textContent = '';
+  loadMeadow();
   tracker.init().catch((e) => {
     console.warn('hand tracker failed', e);
     setHint('手の検出を読み込めませんでした。画面の中央にタンポポを出します', 4000);
@@ -299,36 +320,29 @@ function enterDream() {
   state = 'dream';
   stateT = 0;
   dream = 0;
-  if (!dreamSphere) {
-    const tex = new THREE.TextureLoader().load('assets/field.jpg', (t) => {
-      dreamEnv = pmrem.fromEquirectangular(t).texture;
-    });
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.anisotropy = 4;
-    const geo = new THREE.SphereGeometry(60, 96, 48);
-    geo.scale(-1, 1, 1);
-    dreamSphere = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }));
-    dreamSphere.renderOrder = -10;
-    scene.add(dreamSphere);
+  walk.set(0, 0, 0);
+  if (meadow) {
+    camera.getWorldPosition(_v);
+    meadow.show(scene, new THREE.Vector3(_v.x, _v.y - EYE, _v.z));
+    scene.fog = meadow.fog;
   }
-  dreamSphere.visible = true;
-  // orient the panorama so the sunset glows in the direction the seeds flew
-  camera.getWorldDirection(camFwd);
-  const yawCam = Math.atan2(camFwd.z, camFwd.x);
-  dreamSphere.rotation.y = -(yawCam - SUN_U * Math.PI * 2) + 0.6;
   breeze(true);
   chime([523.25, 659.25, 783.99, 1046.5, 1318.5], 0.16, 0.07);
   showRows();
+  if (navigator.xr && navigator.xr.isSessionSupported) {
+    navigator.xr.isSessionSupported('immersive-ar').then((ok) => { $('btnWalk').hidden = !ok; }).catch(() => {});
+  }
 }
 
 function exitDream() {
+  if (xrSession) { xrSession.end().catch(() => {}); }
   state = 'idle';
   stateT = 0;
   dream = 0;
-  if (dreamSphere) {
-    dreamSphere.visible = false;
-    dreamSphere.material.opacity = 0;
-  }
+  if (meadow) meadow.hide(scene);
+  scene.fog = null;
+  walk.set(0, 0, 0);
+  camera.position.set(0, 0, 0);
   video.style.opacity = 1;
   scene.environment = roomEnv;
   flyers && flyers.clear();
@@ -336,8 +350,39 @@ function exitDream() {
   if (plant) { anchor.remove(plant.root); plant = null; }
   anchor.remove(contact);
   anchor.visible = false;
+  anchor.scale.setScalar(1);
+  $('btnWalk').hidden = true;
   breeze(false);
   showRows();
+}
+
+// --- real walking with WebXR (phones with ARCore): get close to any dandelion
+async function enterXR() {
+  if (!navigator.xr || xrSession) return;
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local-floor'],
+      optionalFeatures: ['dom-overlay'],
+      domOverlay: { root: $('ui') },
+    });
+    renderer.xr.setReferenceSpaceType('local-floor');
+    await renderer.xr.setSession(session);
+    xrSession = session;
+    video.style.opacity = 0;
+    if (meadow) meadow.show(scene, new THREE.Vector3(0, 0, 0));
+    flyers.clear();
+    setHint('歩いたり、しゃがんだりして近づいてみてね 🚶', 5000);
+    session.addEventListener('end', () => {
+      xrSession = null;
+      if (state === 'dream' && meadow) {
+        camera.getWorldPosition(_v);
+        meadow.show(scene, new THREE.Vector3(_v.x, _v.y - EYE, _v.z));
+      }
+    });
+  } catch (e) {
+    console.warn(e);
+    setHint('この端末では歩いて近づくモードが使えません。画面を上下にドラッグすると前後に進めます', 4000);
+  }
 }
 
 function spawnAmbient(n, center) {
@@ -393,6 +438,23 @@ hold($('btnMicBlow'), async () => {
 }, () => { breath.stop(); $('meter').hidden = true; });
 $('btnAgain').addEventListener('click', () => { exitDream(); summon(); });
 $('btnBack').addEventListener('click', () => exitDream());
+$('btnWalk').addEventListener('click', () => enterXR());
+{
+  let drag = null;
+  canvas.addEventListener('pointerdown', (e) => { if (state === 'dream') drag = { x: e.clientX, y: e.clientY }; });
+  window.addEventListener('pointerup', () => { drag = null; });
+  window.addEventListener('pointermove', (e) => {
+    if (!drag || state !== 'dream' || xrSession) return;
+    const dy = e.clientY - drag.y, dx = e.clientX - drag.x;
+    drag = { x: e.clientX, y: e.clientY };
+    camera.getWorldDirection(camFwd);
+    camFwd.y = 0;
+    camFwd.normalize();
+    walk.addScaledVector(camFwd, dy * 0.012);
+    if (orient.has) walk.add(new THREE.Vector3(-camFwd.z, 0, camFwd.x).multiplyScalar(-dx * 0.008));
+    walk.clampLength(0, 20);
+  });
+}
 $('btnFlip').addEventListener('click', async () => {
   facing = facing === 'environment' ? 'user' : 'environment';
   await startCamera();
@@ -465,12 +527,19 @@ function drawDebug() {
 // ---------------------------------------------------------------- main loop
 const clock = new THREE.Timer();
 let fakeT = 0;
+function viewPosition(out) {
+  if (renderer.xr.isPresenting) return renderer.xr.getCamera().getWorldPosition(out);
+  return camera.getWorldPosition(out);
+}
+
 function frame() {
   clock.update();
   const dt = Math.min(clock.getDelta(), 0.05);
   const now = performance.now();
   const t = clock.getElapsed();
+  orient.dreamWalk = state === 'dream';
   orient.update();
+  camera.position.copy(walk);
   camera.updateMatrixWorld();
 
   // hands
@@ -525,7 +594,7 @@ function frame() {
   $('meterBar').style.width = `${Math.round(Math.max(breath.level, micStrength) * 100)}%`;
   blowUpdate(dt, strength);
 
-  camera.getWorldPosition(_v2);
+  viewPosition(_v2);
   if (state === 'blown') {
     setHint('わぁ…！ 綿毛が部屋いっぱいに');
     const left = plant.remaining();
@@ -541,23 +610,22 @@ function frame() {
   if (state === 'dream') {
     dream = Math.min(1, dream + dt / 3.5);
     const e = dream * dream * (3 - 2 * dream);
-    dreamSphere.material.opacity = e;
-    dreamSphere.position.copy(_v2);
-    video.style.opacity = String(1 - e);
+    if (meadow) meadow.update(dt, t, _v2, xrSession ? 1 : e);
+    video.style.opacity = String(xrSession ? 0 : 1 - e);
     if (plant) {
       anchor.scale.setScalar(Math.max(0.0001, 1 - e));
       if (e >= 1) { anchor.visible = false; anchor.scale.setScalar(1); }
     }
     if (dreamEnv && e > 0.5 && scene.environment !== dreamEnv) scene.environment = dreamEnv;
-    hemi.color.set(0xffe9d0);
-    hemi.groundColor.set(0x4a6a2a);
-    hemi.intensity = 0.9;
-    sun.color.set(0xffd9a8);
-    sun.intensity = 2.4;
-    renderer.toneMappingExposure = 1.0;
+    hemi.color.set(0xfff0dc);
+    hemi.groundColor.set(0x5a7a32);
+    hemi.intensity = 1.1;
+    sun.color.set(0xffdcae);
+    sun.intensity = 2.6;
+    renderer.toneMappingExposure = 1.05;
     if (ambient.items.length < 380 && Math.random() < 0.6) spawnAmbient(3, _v2);
     ambient.update(dt, t, _v2, { radius: 7, swirl: 0.12, floor: -0.8, ceil: 2.5 });
-    if (stateT > 2 && stateT < 9) setHint('夢のタンポポ畑へようこそ 🌼 スマホを動かして見回してね');
+    if (stateT > 2 && stateT < 9) setHint(orient.has ? '夢のタンポポ畑へようこそ 🌼 見回したり、画面を上下にドラッグして近づいてね' : '夢のタンポポ畑へようこそ 🌼 ドラッグで見回し、上下で前後に歩けます');
     else if (stateT >= 9) setHint('');
   } else if (state === 'idle' && started) {
     if (!hand && !DEMO && tracker.ready) setHint('手のひらをカメラに映してね ✋');
@@ -569,9 +637,8 @@ function frame() {
 
   sparkles.update(dt);
   renderer.render(scene, camera);
-  requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
+renderer.setAnimationLoop(frame);
 
 // ---------------------------------------------------------------- PWA
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
@@ -579,4 +646,4 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
 }
 
 // expose for testing
-window.__tanpopo = { summon, get trackerReady() { return tracker.ready; }, get state() { return state; }, blow: (s = 1) => { buttonBlow = s; } };
+window.__tanpopo = { orient, get meadow() { return meadow; }, summon, enterDream, get meadowReady() { return !!meadow; }, walk, get trackerReady() { return tracker.ready; }, get state() { return state; }, blow: (s = 1) => { buttonBlow = s; } };

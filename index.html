@@ -24,6 +24,7 @@
   <canvas id="gl"></canvas>
   <canvas id="debug" hidden></canvas>
 
+  <div id="ui">
   <div id="hint" class="hint" aria-live="polite"></div>
 
   <div id="controls" class="controls" hidden>
@@ -47,11 +48,15 @@
       <button id="btnAgain" class="btn primary" type="button"><span class="ico">🌱</span><span>もう一度</span></button>
       <button id="btnBack" class="btn" type="button"><span class="ico">📷</span><span>カメラに戻る</span></button>
     </div>
+    <div class="row">
+      <button id="btnWalk" class="btn" type="button" hidden><span class="ico">🚶</span><span>歩いて近づく</span></button>
+    </div>
     <div class="meter" id="meter" hidden><div id="meterBar"></div></div>
   </div>
 
   <button id="btnFlip" class="corner" type="button" aria-label="カメラ切り替え" hidden>🔄</button>
   <button id="btnInstall" class="corner left" type="button" hidden>⬇︎ インストール</button>
+  </div>
 
   <section id="start" class="start">
     <div class="card">

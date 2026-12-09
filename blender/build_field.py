@@ -20,6 +20,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BUILD = os.path.join(HERE, "build")
 CAM_H = 0.8
+SKY = os.environ.get("FIELD_MODE") == "sky"  # backdrop only: nothing closer than NEAR_CUT
+NEAR_CUT = 24.0
+if SKY:
+    CAM_H = 1.5
 rng = random.Random(2024)
 
 
@@ -145,6 +149,8 @@ def ground(m):
     nt.links.new(dark.outputs[2], b.inputs["Base Color"])
     b.inputs["Transmission Weight"].default_value = 0.15
     g.data.materials.append(gm)
+    if SKY:
+        return g
     mod = g.modifiers.new("grass", "PARTICLE_SYSTEM")
     ps = g.particle_systems[0]
     ps.vertex_group_density = "grass"
@@ -213,7 +219,7 @@ def scatter(flowers, clocks):
     hero = [(1.1, 20, "c", 3.2), (1.5, 75, "f", 3.0), (1.3, 150, "c", 3.4), (1.8, 210, "f", 2.8),
             (1.2, 260, "c", 3.0), (2.0, 320, "c", 3.6), (2.4, 110, "c", 3.3), (2.6, 185, "f", 3.1),
             (2.2, 290, "f", 2.9), (2.9, 40, "c", 3.5)]
-    for d, ang, kind, s in hero:
+    for d, ang, kind, s in ([] if SKY else hero):
         a = math.radians(ang)
         x, y = d * math.cos(a), d * math.sin(a)
         coll = rng.choice(clocks if kind == "c" else flowers)
@@ -226,11 +232,21 @@ def scatter(flowers, clocks):
         x, y = d * math.cos(a), d * math.sin(a)
         if d < 3.0 and rng.random() < 0.5:
             continue
+        if SKY and d < NEAR_CUT:
+            continue
         clock = rng.random() < 0.58
         coll = rng.choice(clocks if clock else flowers)
         s = rng.uniform(1.5, 2.6) if d < 12 else rng.uniform(1.8, 3.0)
         instance(coll, (x, y, terrain_z(x, y) - 0.01), rng.uniform(0, 6.28), s, f"M{n}")
         n += 1
+    if SKY:
+        for i in range(16000):
+            d = NEAR_CUT + 110 * (rng.random() ** 1.4)
+            a = rng.uniform(0, 2 * math.pi)
+            x, y = d * math.cos(a), d * math.sin(a)
+            coll = rng.choice(clocks if rng.random() < 0.55 else flowers)
+            instance(coll, (x, y, terrain_z(x, y) - 0.01), rng.uniform(0, 6.28), rng.uniform(2.4, 3.4), f"S{n}")
+            n += 1
     print("instances", n)
 
 
@@ -250,6 +266,8 @@ def floating_seeds(seed_me, m):
     fl_me.materials[2] = glow
     for i in range(650):
         d = 0.6 + 14 * rng.random() ** 1.6
+        if SKY:
+            d = NEAR_CUT + 30 * rng.random()
         a = rng.uniform(0, 2 * math.pi)
         z = CAM_H + rng.uniform(-0.25, 1.2) + d * rng.uniform(-0.03, 0.25)
         o = bpy.data.objects.new(f"Float{i}", fl_me)
@@ -380,7 +398,7 @@ def render(width, samples):
     sc.render.image_settings.file_format = "OPEN_EXR"
     sc.render.image_settings.color_depth = "16"
     sc.render.image_settings.color_mode = "RGBA"
-    sc.render.filepath = os.path.join(BUILD, "field_raw.exr")
+    sc.render.filepath = os.path.join(BUILD, "sky_raw.exr" if SKY else "field_raw.exr")
     bpy.ops.render.render(write_still=True)
 
 

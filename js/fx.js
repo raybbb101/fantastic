@@ -24,13 +24,19 @@ export class Sparkles {
     this.vel = new Float32Array(max * 3);
     this.life = new Float32Array(max);
     this.age = new Float32Array(max).fill(1e9);
+    for (let i = 0; i < max; i++) this.pos[i * 3 + 1] = -1e5;
     this.base = new Float32Array(max * 3);
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
     geo.setAttribute('color', new THREE.BufferAttribute(this.col, 3));
     this.points = new THREE.Points(geo, new THREE.PointsMaterial({
       size: 0.012, map: dotTexture(), vertexColors: true, transparent: true, depthWrite: false,
-      blending: THREE.AdditiveBlending, sizeAttenuation: true, toneMapped: false,
+      sizeAttenuation: true, toneMapped: false,
+      // add light only; never touch the canvas alpha (otherwise faded sparks
+      // leave dark specks over the camera picture)
+      blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
+      blendSrc: THREE.SrcAlphaFactor, blendDst: THREE.OneFactor,
+      blendSrcAlpha: THREE.ZeroFactor, blendDstAlpha: THREE.OneFactor,
     }));
     this.points.frustumCulled = false;
     this.i = 0;
@@ -61,6 +67,7 @@ export class Sparkles {
       const L = this.life[i];
       if (a > L) {
         this.col[i * 3] = this.col[i * 3 + 1] = this.col[i * 3 + 2] = 0;
+        this.pos[i * 3 + 1] = -1e5; // park dead sparks far away
         continue;
       }
       this.pos[i * 3] += this.vel[i * 3] * dt;

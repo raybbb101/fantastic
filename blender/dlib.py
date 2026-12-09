@@ -14,6 +14,13 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEX = os.path.join(HERE, "build", "tex")
 GOLDEN = math.pi * (3 - math.sqrt(5))
+LOD = False  # low-poly variants for the 3D meadow
+
+
+def q(hi, lo):
+    return lo if LOD else hi
+
+
 HZ = 0.011  # height of the receptacle above the stem tip (involucre sits below it)
 
 
@@ -264,6 +271,7 @@ def place(P, origin, yaw, roll=0.0):
 
 def flower_head(m, rng, n=190, R=0.0058, Lmax=0.0148, Lmin=0.0045):
     """Capitulum: ray florets + stigmas. Returns object with shape key 'Closed'."""
+    n = q(n, 120)
     open_mb, closed_mb = MB(), MB()
     for i in range(n):
         rn = math.sqrt((i + 0.5) / n)
@@ -278,10 +286,10 @@ def flower_head(m, rng, n=190, R=0.0058, Lmax=0.0148, Lmin=0.0045):
         Po = place(ribbon(L, W, a0, bend, cup=0.25, twist=twist), (r0 * math.cos(ang), r0 * math.sin(ang), h0), ang)
         Pc = place(ribbon(L * 0.6, W * 0.6, math.radians(84 + 6 * (1 - rn)), math.radians(8), cup=0.4),
                    (r0 * 0.32 * math.cos(ang), r0 * 0.32 * math.sin(ang), h0 - 0.0085), ang)
-        open_mb.grid(Po, 2, 8, 0)
-        closed_mb.grid(Pc, 2, 8, 0)
+        open_mb.grid(Po, q(2, 1), q(8, 4), 0)
+        closed_mb.grid(Pc, q(2, 1), q(8, 4), 0)
         # stigmas on the inner 65% of florets: split, curling style arms
-        if rn < 0.8:
+        if rn < 0.8 and not LOD:
             sl = 0.0022 + 0.001 * (1 - rn)
             base_o = Vector((r0 * math.cos(ang), r0 * math.sin(ang), h0))
             base_c = Vector((r0 * 0.32 * math.cos(ang), r0 * 0.32 * math.sin(ang), h0 - 0.0085))
@@ -316,7 +324,7 @@ def involucre(m, rng):
         }
         for k, (a0, bend, rr, LL, z0) in cfg.items():
             P = place(ribbon(LL, W * (1.35 if k == "closed" else 1.0), a0, bend, cup=-0.5), (rr * math.cos(ang), rr * math.sin(ang), z0), ang)
-            states[k].grid(P, 2, 8, 0)
+            states[k].grid(P, q(2, 1), q(8, 3), 0)
     for i in range(n_out):
         ang = 2 * math.pi * (i + 0.5) / n_out + rng.uniform(-0.1, 0.1)
         L = 0.0075 * rng.uniform(0.8, 1.15)
@@ -329,10 +337,10 @@ def involucre(m, rng):
         }
         for k, (a0, bend, rr) in cfg.items():
             P = place(ribbon(L, W, a0, bend, cup=-0.4), (rr * math.cos(ang), rr * math.sin(ang), z0), ang)
-            states[k].grid(P, 2, 6, 0)
+            states[k].grid(P, q(2, 1), q(6, 3), 0)
     # small conical base joining stem and bracts
     for mb in states.values():
-        mb.tube(lambda t: Vector((0, 0, -0.002 + (HZ - 0.0085) * t)), lambda t: 0.0016 + 0.0011 * t ** 2, 14, 5, 1)
+        mb.tube(lambda t: Vector((0, 0, -0.002 + (HZ - 0.0085) * t)), lambda t: 0.0016 + 0.0011 * t ** 2, q(14, 7), q(5, 2), 1)
     me = states["open"].build("Involucre", [m["bract"], m["stem"]])
     o = obj_from("Involucre", me)
     add_shape_key(o, "Closed", states["closed"].v)
@@ -342,7 +350,7 @@ def involucre(m, rng):
 
 def receptacle(m):
     mb = MB()
-    mb.tube(lambda t: Vector((0, 0, HZ - 0.004 + 0.0045 * t)), lambda t: 0.0047 * math.sqrt(max(0.0, 1 - t ** 2.2)) + 1e-5, 20, 8, 0, cap=True, v_scale=1)
+    mb.tube(lambda t: Vector((0, 0, HZ - 0.004 + 0.0045 * t)), lambda t: 0.0047 * math.sqrt(max(0.0, 1 - t ** 2.2)) + 1e-5, q(20, 8), q(8, 3), 0, cap=True, v_scale=1)
     return obj_from("Receptacle", mb.build("Receptacle", [m["receptacle"]]))
 
 
@@ -357,19 +365,20 @@ def seed_mesh(m, name="Seed", pappus_elev=(10, 26, 44), radius=0.0068, beak=0.00
     def achC(t):
         return Vector((0, 0, AL * t))
 
-    base = mb.tube(achC, achR, 10, 12, 0)
+    na, nl = q(10, 4), q(12, 3)
+    base = mb.tube(achC, achR, na, nl, 0)
     # ribs: push alternate vertices outward
-    for j in range(13):
-        for i in range(10):
-            idx = base + j * 10 + i
+    for j in range(nl + 1):
+        for i in range(na):
+            idx = base + j * na + i
             v = Vector(mb.v[idx])
             k = 1.18 if i % 2 == 0 else 0.92
             mb.v[idx] = (v.x * k, v.y * k, v.z)
     # beak
-    mb.tube(lambda t: Vector((0, 0, AL + beak * t)), lambda t: 0.00009 + 0.00006 * (1 - t), 5, 6, 1)
+    mb.tube(lambda t: Vector((0, 0, AL + beak * t)), lambda t: 0.00009 + 0.00006 * (1 - t), q(5, 3), q(6, 1), 1)
     top = AL + beak
     # pappus: three cone layers sharing the radial filament texture
-    for li, elev in enumerate(pappus_elev):
+    for li, elev in enumerate(pappus_elev if not LOD else (14, 36)):
         e = math.radians(elev)
         rot_uv = li * 2 * math.pi / 3 + 0.4
 
@@ -385,7 +394,7 @@ def seed_mesh(m, name="Seed", pappus_elev=(10, 26, 44), radius=0.0068, beak=0.00
             rr = 0.5 * (0.02 + 0.98 * t) * 0.97
             return (0.5 + rr * math.cos(a), 0.5 + rr * math.sin(a))
 
-        mb.grid(P, 24, 4, 2, uvfn=uvf)
+        mb.grid(P, q(24, 10), q(4, 2), 2, uvfn=uvf)
     me = mb.build(name, [m["achene"], m["beak"], m["pappus"]])
     return me
 
@@ -418,7 +427,7 @@ def seed_points(n=170, rng=None):
 def stem(m, H=0.16, bend=0.012, r0=0.0021, r1=0.0016, name="Stem"):
     mb = MB()
     C = lambda t: Vector((bend * t * t, 0, H * t))
-    mb.tube(C, lambda t: r0 + (r1 - r0) * t, 12, 28, 0)
+    mb.tube(C, lambda t: r0 + (r1 - r0) * t, q(12, 6), q(28, 10), 0)
     o = obj_from(name, mb.build(name, [m["stem"]]))
     tip = C(1.0)
     tan = (C(1.0) - C(0.98)).normalized()
@@ -440,7 +449,7 @@ def leaf_obj(m, name, L, W, yaw, rng, mat_key="leaf", e0=None, droop=None):
         return Vector((p.x, p.y, p.z + fold + wave))
 
     mb = MB()
-    mb.grid(place(P, (0, 0, 0.0015), yaw), 6, 36, 0)
+    mb.grid(place(P, (0, 0, 0.0015), yaw), q(6, 2), q(36, 14), 0)
     return obj_from(name, mb.build(name, [m[mat_key]]))
 
 

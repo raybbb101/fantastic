@@ -27,7 +27,7 @@ export class OrientationCamera {
     window.addEventListener('pointermove', (e) => {
       if (!drag || this.has) return;
       this.yaw += (e.clientX - drag.x) * 0.005;
-      this.pitch = THREE.MathUtils.clamp(this.pitch + (e.clientY - drag.y) * 0.005, -1.4, 1.4);
+      if (!this.dreamWalk) this.pitch = THREE.MathUtils.clamp(this.pitch + (e.clientY - drag.y) * 0.005, -1.4, 1.4);
       drag = { x: e.clientX, y: e.clientY };
     });
   }
