@@ -20,6 +20,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BUILD = os.path.join(HERE, "build")
 CAM_H = 0.8
+MODE = os.environ.get("FIELD_MODE", "")
+SUNF = MODE == "sunsky"  # sunflower summer backdrop
+SKY = MODE in ("sky", "sunsky")  # backdrop only: nothing closer than NEAR_CUT
+SUN_ROT = math.radians(150) if SUNF else math.radians(-30)
+NEAR_CUT = 24.0
+if SKY:
+    CAM_H = 1.5
 rng = random.Random(2024)
 
 
@@ -145,6 +152,8 @@ def ground(m):
     nt.links.new(dark.outputs[2], b.inputs["Base Color"])
     b.inputs["Transmission Weight"].default_value = 0.15
     g.data.materials.append(gm)
+    if SKY:
+        return g
     mod = g.modifiers.new("grass", "PARTICLE_SYSTEM")
     ps = g.particle_systems[0]
     ps.vertex_group_density = "grass"
@@ -213,7 +222,7 @@ def scatter(flowers, clocks):
     hero = [(1.1, 20, "c", 3.2), (1.5, 75, "f", 3.0), (1.3, 150, "c", 3.4), (1.8, 210, "f", 2.8),
             (1.2, 260, "c", 3.0), (2.0, 320, "c", 3.6), (2.4, 110, "c", 3.3), (2.6, 185, "f", 3.1),
             (2.2, 290, "f", 2.9), (2.9, 40, "c", 3.5)]
-    for d, ang, kind, s in hero:
+    for d, ang, kind, s in ([] if SKY else hero):
         a = math.radians(ang)
         x, y = d * math.cos(a), d * math.sin(a)
         coll = rng.choice(clocks if kind == "c" else flowers)
@@ -226,11 +235,21 @@ def scatter(flowers, clocks):
         x, y = d * math.cos(a), d * math.sin(a)
         if d < 3.0 and rng.random() < 0.5:
             continue
+        if SKY and d < NEAR_CUT:
+            continue
         clock = rng.random() < 0.58
         coll = rng.choice(clocks if clock else flowers)
         s = rng.uniform(1.5, 2.6) if d < 12 else rng.uniform(1.8, 3.0)
         instance(coll, (x, y, terrain_z(x, y) - 0.01), rng.uniform(0, 6.28), s, f"M{n}")
         n += 1
+    if SKY:
+        for i in range(16000):
+            d = NEAR_CUT + 110 * (rng.random() ** 1.4)
+            a = rng.uniform(0, 2 * math.pi)
+            x, y = d * math.cos(a), d * math.sin(a)
+            coll = rng.choice(clocks if rng.random() < 0.55 else flowers)
+            instance(coll, (x, y, terrain_z(x, y) - 0.01), rng.uniform(0, 6.28), rng.uniform(2.4, 3.4), f"S{n}")
+            n += 1
     print("instances", n)
 
 
@@ -250,6 +269,8 @@ def floating_seeds(seed_me, m):
     fl_me.materials[2] = glow
     for i in range(650):
         d = 0.6 + 14 * rng.random() ** 1.6
+        if SKY:
+            d = NEAR_CUT + 30 * rng.random()
         a = rng.uniform(0, 2 * math.pi)
         z = CAM_H + rng.uniform(-0.25, 1.2) + d * rng.uniform(-0.03, 0.25)
         o = bpy.data.objects.new(f"Float{i}", fl_me)
@@ -259,6 +280,26 @@ def floating_seeds(seed_me, m):
         s = rng.uniform(2.2, 3.6)
         o.scale = (s, s, s)
         bpy.context.scene.collection.objects.link(o)
+
+
+def sunflower_field():
+    import sflib
+    sm = sflib.mats()
+    cols = []
+    for i in range(2):
+        c = bpy.data.collections.new(f"VSun{i}")
+        root = sflib.build_sunflower(sm, random.Random(300 + i), lod=True, n_leaves=7, prefix=f"S{i}_")
+        move_tree(root, c)
+        cols.append(c)
+    face = math.pi - SUN_ROT  # head faces -Y locally; turn it towards the sun
+    n = 0
+    for i in range(14000):
+        d = NEAR_CUT + 110 * (rng.random() ** 1.3)
+        a = rng.uniform(0, 2 * math.pi)
+        x, y = d * math.cos(a), d * math.sin(a)
+        instance(rng.choice(cols), (x, y, terrain_z(x, y) - 0.01), face + rng.uniform(-0.35, 0.35), rng.uniform(3.0, 3.8), f"SF{n}")
+        n += 1
+    print("sunflowers", n)
 
 
 def world():
@@ -273,8 +314,8 @@ def world():
         sky.sky_type = "MULTIPLE_SCATTERING"
     except Exception:
         sky.sky_type = "NISHITA"
-    sky.sun_elevation = math.radians(13)
-    sky.sun_rotation = math.radians(-30)
+    sky.sun_elevation = math.radians(36 if SUNF else 13)
+    sky.sun_rotation = SUN_ROT
     sky.sun_size = math.radians(2.5)
     sky.altitude = 200
     sky.air_density = 1.2
@@ -313,7 +354,7 @@ def world():
     cloud.data_type = "RGBA"
     nt.links.new(mul.outputs[0], cloud.inputs[0])
     nt.links.new(sky.outputs[0], cloud.inputs[6])
-    cloud.inputs[7].default_value = (2.2, 1.45, 1.35, 1)  # sun-lit pink-gold cloud colour
+    cloud.inputs[7].default_value = (3.2, 3.1, 3.0, 1) if SUNF else (2.2, 1.45, 1.35, 1)  # cloud colour
     nt.links.new(cloud.outputs[2], bg.inputs[0])
     bg.inputs[1].default_value = 1.0
     return sky
@@ -380,7 +421,7 @@ def render(width, samples):
     sc.render.image_settings.file_format = "OPEN_EXR"
     sc.render.image_settings.color_depth = "16"
     sc.render.image_settings.color_mode = "RGBA"
-    sc.render.filepath = os.path.join(BUILD, "field_raw.exr")
+    sc.render.filepath = os.path.join(BUILD, MODE + "_raw.exr" if SKY else "field_raw.exr")
     bpy.ops.render.render(write_still=True)
 
 
@@ -390,9 +431,12 @@ def main():
     dlib.reset()
     m = dlib.mats()
     ground(m)
-    flowers, clocks, seed_me = make_variants(m)
-    scatter(flowers, clocks)
-    floating_seeds(seed_me, m)
+    if SUNF:
+        sunflower_field()
+    else:
+        flowers, clocks, seed_me = make_variants(m)
+        scatter(flowers, clocks)
+        floating_seeds(seed_me, m)
     world()
     camera()
     compositor()

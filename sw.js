@@ -1,9 +1,9 @@
 // Service worker: the app shell is cached on install, the large assets
 // (3D models, panorama, hand-tracking model) are cached the first time they are used.
-const VERSION = 'tanpopo-v1';
+const VERSION = 'tanpopo-v3';
 const SHELL = [
   './', 'index.html', 'css/style.css', 'manifest.webmanifest',
-  'js/app.js', 'js/hand.js', 'js/voice.js', 'js/breath.js', 'js/orientation.js', 'js/fx.js', 'js/plant.js',
+  'js/app.js', 'js/hand.js', 'js/voice.js', 'js/breath.js', 'js/orientation.js', 'js/fx.js', 'js/plant.js', 'js/meadow.js', 'js/sunflower.js',
   'vendor/three/three.module.js', 'vendor/three/three.core.js',
   'vendor/three/addons/loaders/GLTFLoader.js', 'vendor/three/addons/utils/BufferGeometryUtils.js',
   'vendor/three/addons/utils/SkeletonUtils.js', 'vendor/three/addons/environments/RoomEnvironment.js',

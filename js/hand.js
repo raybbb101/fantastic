@@ -15,7 +15,7 @@ export class HandTracker {
     const opts = (delegate) => ({
       baseOptions: { modelAssetPath: new URL('../models/hand_landmarker.task', import.meta.url).href, delegate },
       runningMode: 'VIDEO',
-      numHands: 1,
+      numHands: 2,
       minHandDetectionConfidence: 0.5,
       minHandPresenceConfidence: 0.5,
       minTrackingConfidence: 0.5,
@@ -30,38 +30,40 @@ export class HandTracker {
     onProgress && onProgress();
   }
 
-  /** returns null or { points:[{x,y,z}], palm:{x,y}, size, handedness } in normalised video coords */
+  /** returns [] or a list of hands: { points, palm:{x,y}, size, handedness, ring } (normalised video coords) */
   detect(video, now) {
-    if (!this.ready || video.readyState < 2) return this.result;
-    if (video.currentTime === this.lastVideoTime) return this.result;
+    if (!this.ready || video.readyState < 2) return this.result || [];
+    if (video.currentTime === this.lastVideoTime) return this.result || [];
     this.lastVideoTime = video.currentTime;
     let r;
     try {
       r = this.lm.detectForVideo(video, now);
     } catch (e) {
-      return this.result;
+      return this.result || [];
     }
-    if (!r || !r.landmarks || !r.landmarks.length) {
-      this.result = null;
-      return null;
-    }
-    const pts = r.landmarks[0];
-    let x = 0, y = 0;
-    for (const i of PALM) { x += pts[i].x; y += pts[i].y; }
-    x /= PALM.length; y /= PALM.length;
-    // nudge from the knuckle line towards the middle of the palm
-    x = x * 0.85 + pts[0].x * 0.15;
-    y = y * 0.85 + pts[0].y * 0.15;
     const vw = video.videoWidth, vh = video.videoHeight;
-    const d = (a, b) => Math.hypot((pts[a].x - pts[b].x) * vw, (pts[a].y - pts[b].y) * vh);
-    // wrist→middle-knuckle and index→pinky knuckle spans (pixels), robust to rotation
-    const size = Math.max(d(0, 9), d(5, 17) * 1.25);
-    this.result = {
-      points: pts,
-      palm: { x, y },
-      size,
-      handedness: r.handedness && r.handedness[0] && r.handedness[0][0] ? r.handedness[0][0].categoryName : '',
-    };
+    this.result = (r && r.landmarks ? r.landmarks : []).map((pts, k) => {
+      let x = 0, y = 0;
+      for (const i of PALM) { x += pts[i].x; y += pts[i].y; }
+      x /= PALM.length; y /= PALM.length;
+      x = x * 0.85 + pts[0].x * 0.15;
+      y = y * 0.85 + pts[0].y * 0.15;
+      const d = (a, b) => Math.hypot((pts[a].x - pts[b].x) * vw, (pts[a].y - pts[b].y) * vh);
+      const size = Math.max(d(0, 9), d(5, 17) * 1.25);
+      // finger ring (OK sign / pinch circle): thumb tip touches index tip and the index is curled into a loop
+      const pinch = d(4, 8) / size;
+      const loop = d(6, 3) / size; // opening of the loop between index middle joint and thumb
+      const curled = d(8, 5) / size < 0.75;
+      const ring = pinch < 0.33 && loop > 0.12 && curled;
+      const cx = (pts[4].x + pts[8].x + pts[6].x + pts[3].x + pts[5].x) / 5;
+      const cy = (pts[4].y + pts[8].y + pts[6].y + pts[3].y + pts[5].y) / 5;
+      const extended = [8, 12, 16, 20].filter((t) => d(t, 0) > d(t - 2, 0) * 1.05).length; // open palm
+      return {
+        points: pts, palm: { x, y }, size, ring, ringCenter: { x: cx, y: cy }, ringSize: d(6, 3),
+        open: extended >= 3,
+        handedness: r.handedness && r.handedness[k] && r.handedness[k][0] ? r.handedness[k][0].categoryName : '',
+      };
+    });
     return this.result;
   }
 }

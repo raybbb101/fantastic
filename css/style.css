@@ -43,6 +43,7 @@ html, body {
 }
 .btn .ico { font-size: 22px; }
 .btn.primary { background: linear-gradient(180deg, rgba(255, 214, 64, .92), rgba(240, 170, 20, .92)); color: #2b1d00; border-color: rgba(255,255,255,.6); font-weight: 700; }
+.btn.primary.sun { background: linear-gradient(180deg, rgba(255, 176, 40, .94), rgba(230, 110, 10, .94)); color: #2a1200; }
 .btn:active, .btn.on { transform: scale(.95); }
 .btn.on { background: rgba(255, 80, 80, .75); box-shadow: 0 0 0 6px rgba(255, 90, 90, .25); }
 .btn:disabled { opacity: .55; }
